@@ -1,0 +1,16 @@
+.DS_Store
+*.app/
+*.dSYM/
+/build/
+/dist/
+/design/
+.signing-identity
+.env*
+*.p8
+*.p12
+*.pem
+*.key
+*.cer
+*.mobileprovision
+*.provisionprofile
+*.keychain-db

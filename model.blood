@@ -1,0 +1,182 @@
+namespace opennaga
+
+// A chord stores a physical Mac key code and the four user modifier bits.
+@derive(Copy, std.Json)
+priv struct Chord {
+    key: u64
+    mods: u64
+}
+
+@derive(std.Json)
+priv struct Binding {
+    action: u64 = 0
+    steps: Vec<Chord> = []
+}
+
+@derive(std.Json)
+priv struct Profile {
+    name: str
+    bundle: str
+    bindings: Vec<Binding>
+}
+
+@derive(std.Json)
+priv struct Config {
+    version: u64 = 1
+    light: bool = false
+    remapping: bool = false
+    plate: u64 = 2
+    profiles: Vec<Profile>
+}
+
+priv fn offset(plate: u64) -> u64 {
+    if plate == 2 { 0 } else if plate == 7 { 2 } else { 9 }
+}
+
+priv fn names() -> Vec<str> {
+    ["Default", "Previous Space", "Next Space", "Mission Control", "App Windows", "Spotlight", "Copy", "Paste", "Cut", "Undo", "Redo", "Select All", "Back", "Forward", "New Tab", "Close Tab", "Screenshot", "Show Desktop", "Disabled", "Custom shortcut", "Macro"]
+}
+
+priv fn glyph(id: u64) -> str {
+    let icons: Vec<str> = ["circle.dotted", "arrow.left", "arrow.right", "rectangle.3.group", "macwindow", "magnifyingglass", "doc.on.doc", "clipboard", "scissors", "arrow.uturn.backward", "arrow.uturn.forward", "selection.pin.in.out", "chevron.left", "chevron.right", "plus.square", "xmark.square", "camera", "desktopcomputer", "nosign", "keyboard", "square.stack.3d.up"]
+    icons.get_cloned(id) ?? "keyboard"
+}
+
+priv fn preset(id: u64) -> Binding {
+    let keys: Vec<u64> = [0,123,124,126,125,49,8,9,7,6,6,0,33,30,17,13,21,103]
+    let mods: Vec<u64> = [0,2,2,2,2,8,8,8,8,8,9,8,8,8,8,8,9,0]
+    let steps: Vec<Chord> = []
+    if id > 0 && id < keys.len() {
+        steps.push(Chord { key: keys[id], mods: mods[id] })
+    }
+    Binding { action: id, steps }
+}
+
+priv fn defaults() -> Config {
+    let bindings: Vec<Binding> = []
+    let plates: Vec<u64> = [2, 7, 12]
+    for count in plates {
+        for i in 0..count {
+            bindings.push(preset(if i < 2 { i + 1 } else { 0 }))
+        }
+    }
+    Config { profiles: [Profile { name: "All Apps", bundle: "", bindings }] }
+}
+
+priv fn valid(c: Config) -> bool {
+    if c.version != 1 || (c.plate != 2 && c.plate != 7 && c.plate != 12) { return false }
+    if c.profiles.is_empty() || c.profiles.len() > 32 || c.profiles[0].bundle != "" { return false }
+    for p in c.profiles {
+        if p.bindings.len() != 21 || p.name.is_empty() { return false }
+        for b in p.bindings {
+            if b.action > 20 || b.steps.len() > 8 { return false }
+            if b.action == 0 || b.action == 18 {
+                if !b.steps.is_empty() { return false }
+            } else if b.steps.is_empty() || (b.action != 20 && b.steps.len() != 1) { return false }
+            for step in b.steps {
+                if step.key > 127 || step.mods > 15 { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn active_profile(c: Config, bundle: str) -> u64 {
+    for i in 1..c.profiles.len() {
+        if c.profiles[i].bundle == bundle { return i }
+    }
+    0
+}
+
+priv fn mask(c: Config, profile: u64) -> u64 {
+    let bits: u64 = 0
+    let bit: u64 = 1
+    for i in 0..c.plate {
+        if c.profiles[profile].bindings[offset(c.plate) + i].action != 0 { bits += bit }
+        bit *= 2
+    }
+    bits
+}
+
+priv fn key_name(code: u64) -> str {
+    let keys = ["A","S","D","F","H","G","Z","X","C","V","§","B","Q","W","E","R","Y","T","1","2","3","4","6","5","=","9","7","–","8","0","]","O","U","[","I","P","Return","L","J","’","K",";","\\",",","/","N","M",".","Tab","Space","`","Delete"]
+    if code < keys.len() { return keys[code].clone() }
+    match code {
+        53 => "Esc"
+        103 => "F11"
+        123 => "←"
+        124 => "→"
+        125 => "↓"
+        126 => "↑"
+        _ => "Key $code"
+    }
+}
+
+priv fn describe(k: Chord) -> str {
+    let s = ""
+    if k.mods / 2 % 2 == 1 { s.push("⌃ ") }
+    if k.mods / 4 % 2 == 1 { s.push("⌥ ") }
+    if k.mods % 2 == 1 { s.push("⇧ ") }
+    if k.mods / 8 % 2 == 1 { s.push("⌘ ") }
+    s.push(key_name(k.key))
+    s
+}
+
+priv fn caption(b: Binding) -> str {
+    if b.action == 19 && !b.steps.is_empty() { return describe(b.steps[0]) }
+    names()[b.action].clone()
+}
+
+test "switch plates and keep separate bindings" {
+    let c = defaults()
+    assert valid(c)
+    assert mask(c, 0) == 3
+    c.profiles[0].bindings[1] = preset(0)
+    assert mask(c, 0) == 1
+    c.plate = 12
+    assert mask(c, 0) == 3
+    c.profiles[0].bindings[20] = preset(18)
+    assert mask(c, 0) == 2051
+    let copy: Config = std.json.decode(std.json.encode(c)) ?? defaults()
+    assert valid(copy) && copy.plate == 12
+    assert copy.profiles[0].bindings[20].action == 18
+}
+
+test "shortcuts and validation" {
+    assert describe(preset(1).steps[0]) == "⌃ ←"
+    assert describe(preset(2).steps[0]) == "⌃ →"
+    let c = defaults()
+    c.profiles[0].bindings[0] = preset(20)
+    assert !valid(c)
+    c.profiles[0].bindings[0].steps.push(Chord { key: 128, mods: 0 })
+    assert !valid(c)
+}
+
+test "app-specific macro round trip and fallback" {
+    let c = defaults()
+    let p = c.profiles[0].clone()
+    p.bundle = "com.apple.Safari"
+    p.name = "Safari"
+    p.bindings[0] = Binding { action: 20,steps: [Chord {key: 8,mods: 8},Chord {key: 9,mods: 8}] }
+    c.profiles.push(p)
+    assert valid(c)
+    let restored: Config = std.json.decode(std.json.encode(c)) ?? defaults()
+    assert active_profile(restored,"com.apple.Safari") == 1
+    assert active_profile(restored,"org.example.Other") == 0
+    assert restored.profiles[1].bindings[0].steps.len() == 2
+    assert restored.profiles[0].bindings[0].action == 1
+    assert restored.profiles[1].bindings[0].steps[1].key == 9
+}
+
+test "old profiles load paused and remapping intent survives restart" {
+    let c = defaults()
+    c.plate = 12
+    let json = std.json.encode(c)
+    let old = json.replace("\"remapping\":false,","")
+    assert !old.contains("remapping")
+    let .Ok(loaded) = try std.json.decode<Config>(old) else { assert false }
+    assert loaded.plate == 12 && !loaded.remapping
+    c.remapping = true
+    let restored: Config = std.json.decode(std.json.encode(c)) ?? defaults()
+    assert restored.remapping && restored.plate == 12
+}

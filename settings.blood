@@ -1,0 +1,149 @@
+namespace opennaga
+
+priv fn options(kind: u64) -> Vec<u64> {
+    match kind {
+        0 => [100,200,400,600,800,1000,1200,1400,1600,1800,2000,2400,2800,3200,4000,4800,6400,8000,12000,16000]
+        1 => [125,500,1000]
+        _ => [0,26,51,77,102,128,153,179,204,230,255]
+    }
+}
+
+priv fn format_setting(kind: u64, n: u64) -> str {
+    match kind {
+        0 => "$n DPI"
+        1 => "$n Hz"
+        _ => "${(n*100+127)/255}%"
+    }
+}
+
+priv fn setting_row(v: Canvas, a: App, kind: u64, y: f64) needs { Mac } {
+    let titles = ["Pointer sensitivity", "USB polling rate", "Brightness"]
+    let icons = ["scope","waveform.path.ecg","sun.max"]
+    let _ = box(v,bounds(245.0,y,795.0,118.0),v.side,16.0)
+    icon(v,268.0,y+35.0,36.0,icons[kind],v.accent)
+    txt(v,326.0,y+29.0,236.0,titles[kind],17.0,v.ink,true)
+    let text = if a.current[kind] is .Some(n) { "Current  ·  ${format_setting(kind,n)}" } else { "Read from mouse first" }
+    txt(v,326.0,y+60.0,230.0,text,13.0,v.muted,false)
+    pill(v,60+kind,568.0,y+42.0,91.0,"Read",false)
+    if a.current[kind].is_some() {
+        let choices: Vec<str> = []
+        for n in options(kind) { choices.push(format_setting(kind,n)) }
+        popup(v,70+kind,675.0,y+42.0,157.0,choices,a.choice[kind])
+        pill(v,80+kind,847.0,y+42.0,80.0,"Apply",true)
+        if a.original[kind].is_some() { pill(v,90+kind,937.0,y+42.0,85.0,"Restore",false) }
+    }
+}
+
+priv fn colors() -> Vec<u64> {
+    [8453888,65535,2854399,10644479,16729263,16727060,16756736,16777215]
+}
+
+priv fn color_name(i: u64) -> str {
+    let labels = ["Lime","Cyan","Blue","Purple","Pink","Red","Orange","White"]
+    labels[i].clone()
+}
+
+priv fn brightness_row(v: Canvas, a: App) needs { Mac } {
+    let _ = box(v,bounds(245.0,221.0,795.0,118.0),v.side,16.0)
+    icon(v,268.0,262.0,36.0,"sun.max",v.accent)
+    txt(v,326.0,251.0,360.0,"Brightness",17.0,v.ink,true)
+    let state = if a.current[2] is .Some(n) { "Last sent this session  ·  ${format_setting(2,n)}" } else { "The Trinity doesn’t report its current level." }
+    txt(v,326.0,282.0,352.0,state,13.0,v.muted,false)
+    let choices: Vec<str> = ["Choose level"]
+    for n in options(2) { choices.push(format_setting(2,n)) }
+    popup(v,72,676.0,263.0,157.0,choices,a.choice[2])
+    pill(v,82,855.0,263.0,160.0,"Set brightness",a.choice[2] != 0)
+}
+
+priv fn settings(v: Canvas, a: App) needs { Mac } {
+    let lighting = a.tab == 2
+    txt(v,245.0,136.0,728.0,if lighting { "Lighting" } else { "Sensitivity" },24.0,v.ink,true)
+    txt(v,245.0,173.0,790.0,if lighting { "Lighting changes apply to the whole mouse across all profiles." } else { "Experimental hardware controls   ·   Applies to the mouse across all profiles." },14.0,v.muted,false)
+    if lighting { brightness_row(v,a) } else { setting_row(v,a,0,221.0) }
+    if !lighting {
+        setting_row(v,a,1,365.0)
+        txt(v,245.0,512.0,780.0,"DPI changes both axes together. Restore returns to the first value read this session.",13.0,v.muted,false)
+    } else {
+        let _ = box(v,bounds(245.0,365.0,795.0,125.0),v.side,16.0)
+        txt(v,268.0,384.0,245.0,"Static color  ·  ${color_name(a.color)}",17.0,v.ink,true)
+        if a.applied_color is .Some(last) {
+            txt(v,526.0,387.0,295.0,"Last sent  ·  ${color_name(last)}",13.0,v.muted,false)
+        }
+        let swatches = colors()
+        for i in 0..swatches.len() {
+            let c = swatches[i]
+            let x = 270.0 + i.to_f64()*58.0
+            if i == a.color { let _ = box(v,bounds(x-4.0,422.0,43.0,43.0),v.ink,21.5) }
+            let r = bounds(x,426.0,35.0,35.0)
+            let _ = box(v,r,rgb((c/65536).to_f64()/255.0,(c/256%256).to_f64()/255.0,(c%256).to_f64()/255.0),17.5)
+            hit(v,120+i,r,color_name(i))
+        }
+        pill(v,130,855.0,427.0,160.0,"Set static color",true)
+        txt(v,245.0,512.0,786.0,"Choose a swatch and set the color to replace the current effect. The previous effect cannot be restored.",13.0,v.muted,false)
+    }
+}
+
+priv fn hardware(mut a: App, id: u64, selection: u64) needs { Mac, HID } {
+    if id >= 120 && id < 128 {
+        a.color = id-120
+        return
+    }
+    if a.device == 0 || device_id() != a.device {
+        a.note = "Connect one Naga Trinity."
+        return
+    }
+    if id == 130 {
+        a.note = static_color(colors()[a.color])
+        if a.note.is_empty() {
+            a.applied_color = .Some(a.color)
+            a.note = "Mouse confirmed ${color_name(a.color)}."
+        }
+        return
+    }
+    if id == 82 {
+        let levels = options(2)
+        if a.choice[2] == 0 || a.choice[2] > levels.len() {
+            a.note = "Choose a brightness level first."
+            return
+        }
+        let level = levels[a.choice[2]-1]
+        let .Some(q) = update_packet(2,level) else { return }
+        a.note = send_light(q)
+        if a.note.is_empty() {
+            a.current[2] = .Some(level)
+            a.note = "Mouse acknowledged ${format_setting(2,level)} brightness."
+        }
+        return
+    }
+    let k = id%10
+    if id >= 70 && id < 80 {
+        a.choice[k] = selection
+        return
+    }
+    let .Some(before) = read_setting(k) else {
+        a.current[k] = .None
+        a.note = "No valid reply from mouse. Controls locked."
+        return
+    }
+    let values = options(k)
+    if id < 70 {
+        a.current[k] = .Some(before)
+        if a.original[k].is_none() { a.original[k] = .Some(before) }
+        a.choice[k] = 0
+        for i in 0..values.len() {
+            if values[i] <= before { a.choice[k] = i }
+        }
+        a.note = "Read ${format_setting(k,before)} from mouse."
+        return
+    }
+    if a.current[k] != .Some(before) {
+        a.current[k] = .None
+        a.note = "Device value changed. Read it again before applying."
+        return
+    }
+    let desired = if id >= 90 { a.original[k] ?? before } else { values[a.choice[k]] }
+    let .Some(q) = update_packet(k,desired) else { return }
+    let ok = exchange(q).is_some()
+    a.current[k] = read_setting(k)
+    a.note = if ok && a.current[k] == .Some(desired) { "Verified ${format_setting(k,desired)} on mouse." } else { "Write not verified. Read again before continuing." }
+}

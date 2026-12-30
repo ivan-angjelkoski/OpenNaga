@@ -1,0 +1,12 @@
+Package {
+    name: "opennaga"
+    version: "0.1.0"
+    entry: "opennaga.main"
+    ffi: Ffi {
+        symbols: ["objc_getClass", "objc_msgSend", "sel_registerName", "opennaga_*", "IO*", "CF*", "CG*", "usleep", "mach_timebase_info"]
+        macos: Link {
+            frameworks: ["AppKit", "Foundation", "IOKit", "CoreFoundation", "CoreGraphics", "ApplicationServices", "ServiceManagement"]
+            libs: ["objc"]
+        }
+    }
+}

@@ -1,0 +1,154 @@
+namespace opennaga
+
+// Trinity 1532:0067. Layout and command IDs documented in README.md.
+priv fn checksum(bytes: Vec<u8>) -> u8 {
+    let sum: u8 = 0
+    for i in 2..88 { sum = sum ^ bytes[i] }
+    sum
+}
+
+priv fn packet(tx: u8, group: u8, command: u8, args: Vec<u8>) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(90, 0)
+    b[1] = tx
+    b[5] = args.len().to_u8()
+    b[6] = group
+    b[7] = command
+    for i in 0..args.len() { b[8 + i] = args[i] }
+    b[88] = checksum(b)
+    b
+}
+
+priv fn query(kind: u64) -> Vec<u8> {
+    match kind {
+        0 => packet(255, 4, 133, [0,0,0,0,0,0,0])
+        1 => packet(255, 0, 133, [0])
+        _ => packet(63, 15, 132, [1,0,0])
+    }
+}
+
+priv fn matches(q: Vec<u8>, b: Vec<u8>) -> bool {
+    if b.len() != 90 || b[0] != 2 || b[88] != checksum(b) { return false }
+    for i in 1..8 { if q[i] != b[i] { return false } }
+    true
+}
+
+priv fn exchange(q: Vec<u8>) -> Option<Vec<u8>> needs { Mac, HID } {
+    let answer: Vec<u8> = Vec.filled(90, 0)
+    if !transfer(q, mut answer).is_empty() || !matches(q, answer) { return .None }
+    .Some(answer)
+}
+
+priv fn setting(b: Vec<u8>, kind: u64) -> Option<u64> {
+    if !matches(query(kind), b) { return .None }
+    if kind == 0 {
+        let x = b[9].to_u64() * 256 + b[10].to_u64()
+        if x < 100 || x > 16000 || b[9] != b[11] || b[10] != b[12] { return .None }
+        return .Some(x)
+    }
+    if kind == 1 {
+        return match b[8] {
+            1 => .Some(1000)
+            2 => .Some(500)
+            8 => .Some(125)
+            _ => .None
+        }
+    }
+    .Some(b[10].to_u64())
+}
+
+priv fn read_setting(kind: u64) -> Option<u64> needs { Mac, HID } {
+    let .Some(b) = exchange(query(kind)) else { return .None }
+    setting(b, kind)
+}
+
+priv fn update_packet(kind: u64, value: u64) -> Option<Vec<u8>> {
+    if kind == 0 && value >= 100 && value <= 16000 {
+        let hi = (value / 256).to_u8()
+        let lo = (value % 256).to_u8()
+        return .Some(packet(255,4,5,[1,hi,lo,hi,lo,0,0]))
+    }
+    if kind == 1 && (value == 125 || value == 500 || value == 1000) {
+        return .Some(packet(255,0,5,[(1000 / value).to_u8()]))
+    }
+    if kind == 2 && value <= 255 { return .Some(packet(63,15,4,[1,0,value.to_u8()])) }
+    .None
+}
+
+priv fn color_reports(rgb_value: u64) -> Vec<Vec<u8>> {
+    if rgb_value > 16777215 { return [] }
+    let r = (rgb_value / 65536).to_u8()
+    let g = (rgb_value / 256 % 256).to_u8()
+    let b = (rgb_value % 256).to_u8()
+    [packet(31,15,2,[0,0,8,0,0,0]),packet(31,15,3,[0,0,0,0,2,r,g,b,r,g,b,r,g,b])]
+}
+
+// This Trinity rejects GET brightness with a valid status 3 reply, while
+// accepting SET commands. Verify writes by their own acknowledgements.
+priv fn send_light(q: Vec<u8>) -> str needs { Mac, HID } {
+    let reply: Vec<u8> = Vec.filled(90,0)
+    let error = transfer(q,mut reply)
+    if !error.is_empty() { return error }
+    if matches(q,reply) { return "" }
+    if reply[88] != checksum(reply) || reply[6] != q[6] || reply[7] != q[7] {
+        return "Invalid lighting response. Reconnect the mouse and try again."
+    }
+    "Lighting command ${q[7]} was not confirmed (status ${reply[0]})."
+}
+
+priv fn static_color(rgb_value: u64) -> str needs { Mac, HID } {
+    let packets = color_reports(rgb_value)
+    if packets.is_empty() { return "Invalid color." }
+    for q in packets {
+        let error = send_light(q)
+        if !error.is_empty() { return error }
+    }
+    ""
+}
+
+test "DPI report and rejection of bad replies" {
+    let b = query(0)
+    b[0] = 2
+    b[9] = 6
+    b[10] = 64
+    b[11] = 6
+    b[12] = 64
+    b[88] = checksum(b)
+    assert setting(b, 0) == .Some(1600)
+    b[88] = 0
+    assert setting(b, 0).is_none()
+    assert setting([], 0).is_none()
+    assert update_packet(0, 16001).is_none()
+    assert update_packet(1, 400).is_none()
+    assert update_packet(2, 256).is_none()
+}
+
+priv fn probe_lighting() needs { Mac, HID, std.sys.Stdio } {
+    let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+    defer { let _ = get(pool,c"drain") }
+    let q = query(2)
+    let reply: Vec<u8> = Vec.filled(90,0)
+    let err = transfer(q,mut reply)
+    std.sys.Stdio.eprintln("Brightness  ${err}  header=${std.json.encode(reply.slice(0,11))}  checksum=${reply[88]}/${checksum(reply)}  valid=${matches(q,reply)}")
+}
+
+test "Trinity rejects brightness reads but accepts the two cyan packets" {
+    let failed: Vec<u8> = Vec.filled(90,0)
+    let header: Vec<u8> = [3,63,0,0,0,3,15,132,1,0,0]
+    for i in 0..header.len() { failed[i] = header[i] }
+    failed[88] = 137
+    assert checksum(failed) == 137 && setting(failed,2).is_none()
+    let effects = color_reports(65535)
+    assert effects.len() == 2 && color_reports(16777216).is_empty()
+    let ack: Vec<u8> = Vec.filled(90,0)
+    let first: Vec<u8> = [2,31,0,0,0,6,15,2,0,0,8,0,0,0]
+    for i in 0..first.len() { ack[i] = first[i] }
+    ack[88] = 3
+    assert matches(effects[0],ack)
+    let second: Vec<u8> = [2,31,0,0,0,14,15,3,0,0,0,0,2,0,255,255,0,255,255,0,255,255]
+    for i in 0..second.len() { ack[i] = second[i] }
+    ack[88] = 0
+    assert matches(effects[1],ack)
+    assert !matches(effects[0],ack)
+    let .Some(level) = update_packet(2,179) else { assert false }
+    assert level[6] == 15 && level[7] == 4 && level[10] == 179 && level[88] == checksum(level)
+}

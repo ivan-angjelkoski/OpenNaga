@@ -1,0 +1,173 @@
+namespace opennaga
+
+// Only open the two keyboard collections of the matched USB Trinity. Reading
+// queues synchronously avoids both event-tap attribution and run-loop teardown.
+priv extern service Pad {
+    fn create(allocator: u64, device: u64, depth: u64, options: u32) -> u64 = "IOHIDQueueCreate"
+    fn add(q: u64, el: u64) = "IOHIDQueueAddElement"
+    fn contains(q: u64, el: u64) -> bool = "IOHIDQueueContainsElement"
+    fn begin(q: u64) = "IOHIDQueueStart"
+    fn end(q: u64) = "IOHIDQueueStop"
+    fn poll(q: u64) -> u64 = "IOHIDQueueCopyNextValue"
+    fn element(value: u64) -> u64 = "IOHIDValueGetElement"
+    fn time(event: u64) -> u64 = "CGEventGetTimestamp"
+    fn timebase(@ptr mut scale: [u32]) -> i32 = "mach_timebase_info"
+}
+
+priv fn thumb(usage: u32) -> Option<u64> {
+    if usage >= 30 && usage <= 39 { return .Some(usage.to_u64()-30) }
+    if usage == 45 || usage == 46 { return .Some(usage.to_u64()-35) }
+    if usage >= 89 && usage <= 97 { return .Some(usage.to_u64()-89) }
+    if usage == 98 { return .Some(9) }
+    if usage == 86 { return .Some(10) }
+    if usage == 87 { return .Some(11) }
+    .None
+}
+
+// Use shared access. macOS refuses exclusive keyboard opens for a normal user.
+priv fn attach_pad(ctx: u64, s: u32) -> bool needs { Mac, HID, Quartz, Pad } {
+    let dev = HID.create(0,s)
+    if dev == 0 { return false }
+    let ok = false
+    defer { if !ok { HID.release(dev) } }
+    if HID.open(dev,0) != 0 { return false }
+    defer { if !ok { let _ = HID.close(dev,0) } }
+    let elements = Quartz.elements(dev,0,0)
+    if elements == 0 { return false }
+    defer HID.release(elements)
+    let q = Pad.create(0,dev,128,0)
+    if q == 0 { return false }
+    defer { if !ok { HID.release(q) } }
+    let buttons: u64 = 0
+    for j in 0..Quartz.count(elements) {
+        let el = Quartz.at(elements,j)
+        if Quartz.page(el) != 7 { continue }
+        let .Some(i) = thumb(Quartz.usage(el)) else { continue }
+        Pad.add(q,el)
+        if Pad.contains(q,el) { buttons = buttons | (1 << i) }
+    }
+    if buttons != 4095 { return false }
+    append(item(ctx,4),number(dev))
+    append(item(ctx,7),number(q))
+    Pad.begin(q)
+    ok = true
+    true
+}
+
+priv fn release_pad(ctx: u64) needs { Mac, HID, Quartz, Pad } {
+    let queues = item(ctx,7)
+    for i in 0..get(queues,c"count") {
+        let q = value_at(queues,i)
+        Pad.end(q)
+        HID.release(q)
+    }
+}
+
+// Track presses on both interfaces independently. A duplicated report must
+// not fire the same assignment twice or release another held button.
+priv fn pad_transition(ctx: u64, port: u64, i: u64, down: bool) -> bool needs { Mac } {
+    let held = value_at(ctx,9)
+    let bit: u64 = 1 << (i+port*12)
+    let both: u64 = (1 << i) | (4096 << i)
+    if down {
+        put(ctx,9,held | bit)
+        return held & both == 0
+    }
+    if held & bit == 0 { return false }
+    let next = held-bit
+    put(ctx,9,next)
+    next & both == 0
+}
+
+priv fn pull_pad(ctx: u64) needs { Mac, HID, Quartz, Pad } {
+    let queues = item(ctx,7)
+    let stamps = item(ctx,8)
+    for port in 0..get(queues,c"count") {
+        let q = value_at(queues,port)
+        for _n in 0..128 {
+            let value = Pad.poll(q)
+            if value == 0 { break }
+            defer HID.release(value)
+            let usage = Quartz.usage(Pad.element(value))
+            let .Some(i) = thumb(usage) else { continue }
+            let down = Quartz.integer(value) != 0
+            if !pad_transition(ctx,port,i,down) { continue }
+            if i >= value_at(ctx,0) || !down { continue }
+            // mach_absolute_time on the HID value and CGEvent's nanoseconds
+            // both use system uptime. Keep a single-use press for filtering.
+            let ticks = Quartz.timestamp(value)
+            let scale = value_at(ctx,10)
+            let divisor = value_at(ctx,11)
+            let stamp = ticks/divisor*scale + (ticks%divisor)*scale/divisor
+            put(stamps,i,stamp)
+            let output = item(ctx,3)
+            if get(output,c"count") < 64 { append(output,number(i)) }
+        }
+    }
+}
+
+priv fn near_press(stamp: u64, time: u64) -> bool {
+    if stamp == 0 || time == 0 { return false }
+    let diff = if stamp > time { stamp-time } else { time-stamp }
+    diff <= 8000000
+}
+
+// The queue is the sole source of actions. The tap only suppresses matching
+// keystrokes, leaving all other keyboards alone even if their keys are held.
+priv fn filter_pad(ctx: u64, i: u64, up: bool, event: u64) -> u64 needs { Mac, HID, Quartz, Pad } {
+    let bit: u64 = 1 << i
+    let held = value_at(ctx,2)
+    if up {
+        if held & bit == 0 { return event }
+        put(ctx,2,held-bit)
+        return 0
+    }
+    if value_at(ctx,1) & bit == 0 { return event }
+    if Quartz.field(event,8) != 0 { return if held & bit != 0 { 0 } else { event } }
+    let stamps = item(ctx,8)
+    let when = Pad.time(event)
+    // The HID queue and the window server deliver concurrently. Allow a
+    // bounded two milliseconds for the device to win that race.
+    for attempt in 0..5 {
+        pull_pad(ctx)
+        if near_press(value_at(stamps,i),when) {
+            put(stamps,i,0)
+            put(ctx,2,held | bit)
+            return 0
+        }
+        if attempt < 4 { let _ = HID.delay(500) }
+    }
+    event
+}
+
+test "only suppress a matching physical press" {
+    assert near_press(10000000,10000002)
+    assert !near_press(0,1234)
+    assert !near_press(10000000,20000000)
+}
+
+test "keyboard and keypad HID usage translation" {
+    assert thumb(30) == .Some(0)
+    assert thumb(31) == .Some(1)
+    assert thumb(89) == .Some(0)
+    assert thumb(98) == .Some(9)
+    assert thumb(46) == .Some(11)
+    assert thumb(4).is_none()
+}
+
+test "duplicate keyboard interfaces release once" {
+    provide { Mac, Pad } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let ctx = input_context(12,3)
+        defer { let _ = get(ctx,c"release") }
+        assert pad_transition(ctx,0,0,true)
+        assert !pad_transition(ctx,0,0,true)
+        assert !pad_transition(ctx,1,0,true)
+        assert pad_transition(ctx,0,1,true)
+        assert !pad_transition(ctx,0,0,false)
+        assert pad_transition(ctx,1,0,false)
+        assert pad_transition(ctx,0,1,false)
+        assert value_at(ctx,9) == 0
+    }
+}

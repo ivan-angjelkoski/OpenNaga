@@ -1,0 +1,91 @@
+namespace opennaga
+
+priv extern service HID {
+    @c_symbol("opennaga_filter") fn handler() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+    fn matching(kind: std.ffi.CStr) -> u64 = "IOServiceMatching"
+    fn services(port: u32, matching: u64, @ptr mut it: [u32]) -> i32 = "IOServiceGetMatchingServices"
+    fn next(it: u32) -> u32 = "IOIteratorNext"
+    fn drop_io(item: u32) -> i32 = "IOObjectRelease"
+    fn property(item: u32, name: u64, alloc: u64, opts: u32) -> u64 = "IORegistryEntryCreateCFProperty"
+    fn identifier(item: u32, @ptr mut id: [u64]) -> i32 = "IORegistryEntryGetRegistryEntryID"
+    fn release(ref: u64) = "CFRelease"
+    fn create(alloc: u64, service_id: u32) -> u64 = "IOHIDDeviceCreate"
+    fn open(dev: u64, opts: u32) -> i32 = "IOHIDDeviceOpen"
+    fn close(dev: u64, opts: u32) -> i32 = "IOHIDDeviceClose"
+    fn write(dev: u64, kind: u32, id: u64, data: [u8]) -> i32 = "IOHIDDeviceSetReport"
+    fn read(dev: u64, kind: u32, id: u64, @ptr mut data: [u8], @ptr mut len: [u64]) -> i32 = "IOHIDDeviceGetReport"
+    fn delay(micros: u32) -> i32 = "usleep"
+}
+
+
+priv fn property(item: u32, key: str) -> u64 needs { Mac, HID } {
+    let value = HID.property(item, ns(key), 0, 0)
+    if value == 0 { return 0 }
+    defer HID.release(value)
+    get(value, c"unsignedLongLongValue")
+}
+
+priv fn devices() -> Vec<u32> needs { Mac, HID } {
+    let list: Vec<u32> = []
+    let it: Vec<u32> = [0]
+    if HID.services(0, HID.matching(c"IOHIDDevice"), mut it.items.slice_mut(0,1)) != 0 { return list }
+    defer { let _ = HID.drop_io(it[0]) }
+    while true {
+        let s = HID.next(it[0])
+        if s == 0 { break }
+        if property(s,"VendorID") == 5426 && property(s,"ProductID") == 103 && property(s,"PrimaryUsagePage") == 1 {
+            list.push(s)
+        } else { let _ = HID.drop_io(s) }
+    }
+    list
+}
+
+priv fn mouse() -> u32 needs { Mac, HID } {
+    let found: u32 = 0
+    let count: u64 = 0
+    for s in devices() {
+        if property(s,"PrimaryUsage") == 2 && property(s,"MaxFeatureReportSize") == 90 {
+            count += 1
+            if found == 0 {
+                found = s
+                continue
+            }
+        }
+        let _ = HID.drop_io(s)
+    }
+    if count > 1 {
+        let _ = HID.drop_io(found)
+        return 0
+    }
+    found
+}
+
+priv fn device_id() -> u64 needs { Mac, HID } {
+    let s = mouse()
+    if s == 0 { return 0 }
+    defer { let _ = HID.drop_io(s) }
+    let id: Vec<u64> = [0]
+    let _ = HID.identifier(s, mut id.items.slice_mut(0,1))
+    id[0]
+}
+
+priv fn transfer(q: Vec<u8>, mut answer: Vec<u8>) -> str needs { Mac, HID } {
+    if q.len() != 90 || answer.len() != 90 { return "Incorrect report size." }
+    let s = mouse()
+    if s == 0 { return "Connect one Trinity." }
+    defer { let _ = HID.drop_io(s) }
+    let dev = HID.create(0,s)
+    if dev == 0 { return "Unable to access USB interface." }
+    defer HID.release(dev)
+    let opened = HID.open(dev,0)
+    if opened != 0 { return "USB open failed ($opened)." }
+    defer { let _ = HID.close(dev,0) }
+    let sent = HID.write(dev,2,0,q)
+    if sent != 0 { return "USB request failed ($sent)." }
+    let _ = HID.delay(10000)
+    let len: Vec<u64> = [90]
+    let received = HID.read(dev,2,0,mut answer.items.slice_mut(0,90),mut len.items.slice_mut(0,1))
+    if received != 0 { return "USB response failed ($received)." }
+    if len[0] != 90 { return "Short USB response (${len[0]} bytes)." }
+    ""
+}

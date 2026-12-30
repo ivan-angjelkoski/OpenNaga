@@ -1,0 +1,120 @@
+namespace opennaga
+
+// AppKit on Apple silicon. Each message uses its fixed ABI, including
+// homogeneous floating-point aggregates (NSRect and NSSize).
+@repr(C) @derive(Copy)
+priv struct Rect {
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+priv extern service Mac {
+    fn with_error(obj: u64, sel: u64, @ptr mut err: [u64]) -> bool = "objc_msgSend"
+    fn window(obj: u64, sel: u64, move r: Rect, mask: u64, backing: u64, defer_show: bool) -> u64 = "objc_msgSend"
+    fn number(obj: u64, sel: u64) -> f64 = "objc_msgSend"
+    fn cls(name: std.ffi.CStr) -> u64 = "objc_getClass"
+    fn sel(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn get(obj: u64, sel: u64) -> u64 = "objc_msgSend"
+    fn one(obj: u64, sel: u64, a: u64) -> u64 = "objc_msgSend"
+    fn two(obj: u64, sel: u64, a: u64, b: u64) -> u64 = "objc_msgSend"
+    fn three(obj: u64, sel: u64, a: u64, b: u64, c: u64) -> u64 = "objc_msgSend"
+    fn event(obj: u64, sel: u64, mask: u64, until: u64, mode: u64, dequeue: bool) -> u64 = "objc_msgSend"
+    fn flag(obj: u64, sel: u64) -> bool = "objc_msgSend"
+    fn bool_arg(obj: u64, sel: u64, arg: u64) -> bool = "objc_msgSend"
+    fn real(obj: u64, sel: u64, x: f64) -> u64 = "objc_msgSend"
+    fn font(obj: u64, sel: u64, size: f64, weight: f64) -> u64 = "objc_msgSend"
+    fn color(obj: u64, sel: u64, r: f64, g: f64, b: f64, a: f64) -> u64 = "objc_msgSend"
+    fn bitmap(obj: u64, sel: u64, move r: Rect) -> u64 = "objc_msgSend"
+    fn render(obj: u64, sel: u64, move r: Rect, rep: u64) = "objc_msgSend"
+    fn frame(obj: u64, sel: u64, move r: Rect) = "objc_msgSend"
+    fn utf8(obj: u64, sel: u64, text: [u8], encoding: u64) -> u64 = "objc_msgSend"
+    fn copy_bytes(obj: u64, sel: u64, mut bytes: [u8]) = "objc_msgSend"
+}
+
+priv fn get(obj: u64, name: std.ffi.CStr) -> u64 needs { Mac } {
+    Mac.get(obj, Mac.sel(name))
+}
+
+priv fn send(obj: u64, name: std.ffi.CStr, value: u64) -> u64 needs { Mac } {
+    Mac.one(obj, Mac.sel(name), value)
+}
+
+priv fn yes(obj: u64, name: std.ffi.CStr) -> bool needs { Mac } {
+    Mac.flag(obj, Mac.sel(name))
+}
+
+priv fn make(class_name: std.ffi.CStr) -> u64 needs { Mac } {
+    get(get(Mac.cls(class_name), c"new"), c"autorelease")
+}
+
+priv fn ns(s: str) -> u64 needs { Mac } {
+    let raw = get(Mac.cls(c"NSString"), c"alloc")
+    get(Mac.utf8(raw, Mac.sel(c"initWithBytes:length:encoding:"), s, 4), c"autorelease")
+}
+
+priv fn text_data(data: u64) -> str needs { Mac } {
+    let size = get(data, c"length")
+    if size == 0 || size > 65536 { return "" }
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    Mac.copy_bytes(data, Mac.sel(c"getBytes:length:"), mut bytes.items.slice_mut(0, size))
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn string(s: u64) -> str needs { Mac } {
+    text_data(send(s, c"dataUsingEncoding:", 4))
+}
+
+priv fn bounds(x: f64, top: f64, w: f64, h: f64) -> Rect {
+    Rect { x: x, y: 650.0 - top - h, w: w, h: h }
+}
+
+priv fn position(view: u64, r: Rect) needs { Mac } {
+    Mac.frame(view, Mac.sel(c"setFrame:"), r)
+}
+
+priv fn rgb(r: f64, g: f64, b: f64) -> u64 needs { Mac } {
+    Mac.color(Mac.cls(c"NSColor"), Mac.sel(c"colorWithSRGBRed:green:blue:alpha:"), r, g, b, 1.0)
+}
+
+priv fn paint(view: u64, color: u64, radius: f64) needs { Mac } {
+    let _ = send(view, c"setWantsLayer:", 1)
+    let layer = get(view, c"layer")
+    let _ = send(layer, c"setBackgroundColor:", get(color, c"CGColor"))
+    let _ = Mac.real(layer, Mac.sel(c"setCornerRadius:"), radius)
+}
+
+priv fn label(parent: u64, r: Rect, value: str, size: f64, weight: f64, color: u64) -> u64 needs { Mac } {
+    let field = send(Mac.cls(c"NSTextField"), c"labelWithString:", ns(value))
+    position(field, r)
+    let _ = send(field, c"setFont:", Mac.font(Mac.cls(c"NSFont"), Mac.sel(c"systemFontOfSize:weight:"), size, weight))
+    let _ = send(field, c"setTextColor:", color)
+    let _ = send(field, c"setLineBreakMode:", 4)
+    let _ = send(field, c"setMaximumNumberOfLines:", 1)
+    let _ = send(parent, c"addSubview:", field)
+    field
+}
+
+priv fn symbol(name: str, hint: str) -> u64 needs { Mac } {
+    Mac.two(Mac.cls(c"NSImage"), Mac.sel(c"imageWithSystemSymbolName:accessibilityDescription:"), ns(name), ns(hint))
+}
+
+priv fn wire(control: u64, queue: u64, id: u64) needs { Mac } {
+    let _ = send(control, c"setTag:", id)
+    let _ = send(control, c"setTarget:", queue)
+    let _ = send(control, c"setAction:", Mac.sel(c"addObject:"))
+}
+
+priv fn button(parent: u64, queue: u64, id: u64, r: Rect, icon: str, hint: str) -> u64 needs { Mac } {
+    let b = make(c"NSButton")
+    let _ = send(b, c"setTitle:", ns(""))
+    let _ = send(b, c"setBordered:", 0)
+    let _ = send(b, c"setImage:", symbol(icon, hint))
+    let _ = send(b, c"setToolTip:", ns(hint))
+    let _ = send(b, c"setAccessibilityLabel:", ns(hint))
+    position(b, r)
+    wire(b, queue, id)
+    let _ = send(parent, c"addSubview:", b)
+    b
+}

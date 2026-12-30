@@ -1,0 +1,55 @@
+namespace opennaga
+
+// Read the effective state from macOS, including changes from Login Items.
+priv fn login_service() -> u64 needs { Mac } {
+    get(Mac.cls(c"SMAppService"),c"mainAppService")
+}
+
+priv fn login_status() -> u64 needs { Mac } {
+    let service = login_service()
+    if service == 0 { return 3 }
+    get(service,c"status")
+}
+
+priv fn login_control(v: Canvas, state: u64) needs { Mac } {
+    line(v,20.0,460.0,166.0,1.0,v.line)
+    txt(v,20.0,479.0,125.0,"Start at login",13.0,v.ink,false)
+    if state == 2 {
+        pill(v,7,126.0,471.0,68.0,"Review",false)
+        return
+    }
+    let control = make(c"NSSwitch")
+    let _ = send(control,c"setState:",if state == 1 { 1 } else { 0 })
+    let _ = send(control,c"setAccessibilityLabel:",ns("Start at login"))
+    let _ = send(control,c"setToolTip:",ns("Launch OpenNaga automatically when you log in"))
+    position(control,bounds(146.0,474.0,42.0,28.0))
+    wire(control,v.queue,7)
+    let _ = send(v.root,c"addSubview:",control)
+}
+
+priv fn change_login(mut a: App, enabled: bool) needs { Mac } {
+    let service = login_service()
+    let state = login_status()
+    if state == 2 {
+        let _ = get(Mac.cls(c"SMAppService"),c"openSystemSettingsLoginItems")
+        a.note = "Allow OpenNaga in Login Items."
+        return
+    }
+    if service == 0 {
+        a.note = "Service Management is unavailable."
+        return
+    }
+    if enabled != (state == 1) {
+        let err: Vec<u64> = [0]
+        let selector = if enabled { Mac.sel(c"registerAndReturnError:") } else { Mac.sel(c"unregisterAndReturnError:") }
+        let success = Mac.with_error(service,selector,mut err.items.slice_mut(0,1))
+        if !success && err[0] != 0 {
+            a.note = string(get(err[0],c"localizedDescription"))
+        }
+    }
+    a.login = login_status()
+    if a.login == 2 { a.note = "Approve OpenNaga in System Settings → Login Items." }
+    else if a.login == 1 && enabled { a.note = "OpenNaga will start when you log in." }
+    else if !enabled && a.login == 0 { a.note = "Start at login is off." }
+    else if a.note.is_empty() { a.note = "Could not change Login Items. Check System Settings." }
+}

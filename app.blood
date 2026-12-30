@@ -1,0 +1,236 @@
+namespace opennaga
+
+priv fn run_buttons(mut a: App) needs { Mac, HID, Quartz, Pad } {
+    if a.session.ctx == 0 { return }
+    if a.config.plate != 2 { pull_pad(a.session.ctx) }
+    let q = item(a.session.ctx,3)
+    while get(q,c"count") > 0 {
+        let i = value_at(q,0)
+        let _ = send(q,c"removeObjectAtIndex:",0)
+        if i >= a.config.plate { continue }
+        let b = a.config.profiles[a.active].bindings[offset(a.config.plate)+i]
+        a.pending = b.steps.clone()
+        a.step = 0
+        a.due = 0
+        a.note = "Button ${i+1}   ·   ${caption(b)}"
+        if yes(a.window,c"isKeyWindow") && !a.record && a.tab == 0 { select_button(mut a,i) }
+        a.dirty = true
+    }
+    if a.step < a.pending.len() && std.perf.now_ns() >= a.due {
+        if !post(a.pending[a.step]) {
+            pause(mut a)
+            a.note = "Shortcut unavailable. Check Accessibility."
+            a.dirty = true
+            return
+        }
+        a.step += 1
+        a.due = std.perf.now_ns()+100000000
+    }
+}
+
+priv fn tick(mut a: App, check_device: bool) needs { Mac, HID, Quartz, Pad } {
+    if check_device {
+        let status = login_status()
+        if status != a.login {
+            a.login = status
+            a.note = ""
+            a.dirty = true
+        }
+        let dev = device_id()
+        if a.device != dev {
+            pause(mut a)
+            a.device = dev
+            a.original = [.None,.None,.None]
+            a.current = [.None,.None,.None]
+            a.applied_color = .None
+            a.choice[2] = 0
+            a.note = if dev == 0 { "Trinity disconnected." } else { "Trinity connected. Enable remapping when ready." }
+            if a.config.remapping { enable(mut a,false) }
+            a.dirty = true
+        }
+        if a.session.tap != 0 && !Quartz.enabled(a.session.tap) {
+            pause(mut a)
+            a.note = "macOS stopped remapping. Enable it to retry."
+            a.dirty = true
+        }
+    }
+    let front = get(get(Mac.cls(c"NSWorkspace"),c"sharedWorkspace"),c"frontmostApplication")
+    let id = string(get(front,c"bundleIdentifier"))
+    let active = active_profile(a.config,id)
+    if a.active != active {
+        a.active = active
+        a.dirty = true
+        sync_input(a)
+    }
+    run_buttons(mut a)
+}
+
+priv fn drain(mut a: App) -> bool needs { Mac, HID, Quartz, Pad } {
+    while get(a.queue,c"count") > 0 {
+        let control = item(a.queue,0)
+        let tag = get(control,c"tag")
+        let selection = if tag == 7 { get(control,c"state") } else if tag == 30 || tag == 40 || (tag >= 70 && tag <= 72) { get(control,c"indexOfSelectedItem") } else { 0 }
+        let _ = send(a.queue,c"removeObjectAtIndex:",0)
+        if tag == 5 { return false }
+        act(mut a,tag,selection)
+    }
+    if a.dirty {
+        redraw(a)
+        a.dirty = false
+    }
+    true
+}
+
+priv fn pump(app: u64, mut a: App, wait: f64) -> bool needs { Mac, HID, Quartz, Pad } {
+    let date = Mac.real(Mac.cls(c"NSDate"),Mac.sel(c"dateWithTimeIntervalSinceNow:"),wait)
+    let event = Mac.event(app,Mac.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),std.u64.MAX,date,ns("kCFRunLoopDefaultMode"),true)
+    if event != 0 {
+        if get(event,c"type") == 10 && yes(a.window,c"isKeyWindow") {
+            let key = get(event,c"keyCode") % 65536
+            let mods = get(event,c"modifierFlags")/131072%16
+            if a.record {
+                a.record = false
+                if key != 53 && key <= 127 {
+                    if a.draft.action != 20 { a.draft = preset(19) }
+                    a.draft.steps.push(Chord { key,mods })
+                    a.note = "Apply to save your shortcut."
+                }
+                a.dirty = true
+                return true
+            }
+            if mods == 8 && key == 12 { return false }
+            if mods == 8 && key == 13 {
+                let _ = send(a.window,c"orderOut:",0)
+                return true
+            }
+        }
+        let _ = send(app,c"sendEvent:",event)
+    }
+    let _ = get(app,c"updateWindows")
+    drain(mut a)
+}
+
+priv fn snapshot(a: App, file: str) needs { Mac } {
+    let root = get(a.window,c"contentView")
+    let _ = get(root,c"displayIfNeeded")
+    let rect = bounds(0.0,0.0,1080.0,650.0)
+    let rep = Mac.bitmap(root,Mac.sel(c"bitmapImageRepForCachingDisplayInRect:"),rect)
+    Mac.render(root,Mac.sel(c"cacheDisplayInRect:toBitmapImageRep:"),rect,rep)
+    let png = Mac.two(rep,Mac.sel(c"representationUsingType:properties:"),4,get(Mac.cls(c"NSDictionary"),c"dictionary"))
+    let _ = Mac.two(png,Mac.sel(c"writeToFile:atomically:"),ns(file),1)
+}
+
+priv fn click(mut a: App, id: u64) needs { Mac, HID, Quartz, Pad } {
+    let view = send(get(a.window,c"contentView"),c"viewWithTag:",id)
+    assert view != 0
+    let _ = send(view,c"performClick:",0)
+    assert drain(mut a)
+}
+
+priv fn launch(config: Config, path: str, smoke: bool, note: str) needs { Mac, HID, Quartz, Pad, std.sys.Stdio } {
+    let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+    let app = get(Mac.cls(c"NSApplication"),c"sharedApplication")
+    let _ = send(app,c"setActivationPolicy:",1)
+    let _ = get(app,c"finishLaunching")
+    let window = Mac.window(get(Mac.cls(c"NSWindow"),c"alloc"),Mac.sel(c"initWithContentRect:styleMask:backing:defer:"),bounds(0.0,0.0,1080.0,650.0),32775,2,false)
+    let _ = send(window,c"setTitle:",ns("OpenNaga"))
+    let _ = send(window,c"setTitleVisibility:",1)
+    let _ = send(window,c"setTitlebarAppearsTransparent:",1)
+    let _ = send(window,c"setMovableByWindowBackground:",1)
+    let _ = send(window,c"setReleasedWhenClosed:",0)
+    let _ = get(window,c"center")
+    let queue = make(c"NSMutableArray")
+    let bar = get(Mac.cls(c"NSStatusBar"),c"systemStatusBar")
+    let status = Mac.real(bar,Mac.sel(c"statusItemWithLength:"),-2.0)
+    let anchor = get(status,c"button")
+    let _ = send(anchor,c"setImage:",symbol("computermouse.fill","OpenNaga"))
+    let _ = send(anchor,c"setToolTip:",ns("Show OpenNaga"))
+    wire(anchor,queue,1)
+    let resource = Mac.two(get(Mac.cls(c"NSBundle"),c"mainBundle"),Mac.sel(c"pathForResource:ofType:"),ns("trinity"),ns("png"))
+    let image = send(get(Mac.cls(c"NSImage"),c"alloc"),c"initWithContentsOfFile:",resource)
+    let a = App { window,queue,image,device: device_id(),path: path.clone(),config: config.clone(),note: note.clone(),current: [.None,.None,.None],original: [.None,.None,.None],choice: [0,0,0] }
+    a.login = login_status()
+    select_button(mut a,0)
+    if !smoke && a.config.remapping { enable(mut a,false) }
+    assert drain(mut a)
+    show(window)
+    if smoke {
+        assert image != 0 && login_service() != 0
+        std.sys.Stdio.eprintln("Login service status ${a.login}")
+        for _i in 0..6 { assert pump(app,mut a,0.03) }
+        snapshot(a,"design/actual-device.png")
+        click(mut a,22)
+        click(mut a,4)
+        click(mut a,101)
+        assert a.config.plate == 12 && a.index == 1
+        snapshot(a,"design/actual-grid.png")
+        click(mut a,21)
+        click(mut a,101)
+        snapshot(a,"design/actual-ring.png")
+        click(mut a,42)
+        click(mut a,43)
+        assert a.config.profiles[0].bindings[3].action == 0
+        click(mut a,44)
+        assert a.config.profiles[0].bindings[3].action == 2
+        click(mut a,11)
+        snapshot(a,"design/actual-sensitivity.png")
+        click(mut a,12)
+        snapshot(a,"design/actual-lighting.png")
+        click(mut a,13)
+        assert a.tab == 3 && a.draft.action == 20
+        std.sys.Stdio.eprintln("OpenNaga smoke passed · USB ${a.device}")
+    } else {
+        let next: u64 = 0
+        while true {
+            let frame = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+            defer { let _ = get(frame,c"drain") }
+            let now = std.perf.now_ns()
+            tick(mut a,now >= next)
+            if now >= next { next = now + 1500000000 }
+            if !pump(app,mut a,if a.session.ctx == 0 { 0.35 } else { 0.012 }) { break }
+        }
+    }
+    stop(mut a.session)
+    let _ = get(image,c"release")
+    let _ = get(window,c"release")
+    let _ = get(pool,c"drain")
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.args().contains("--probe-lighting") {
+        provide { Mac,HID } { probe_lighting() }
+        return
+    }
+    let smoke = std.os.args().contains("--smoke")
+    let path = ""
+    let config = defaults()
+    let note = ""
+    if !smoke {
+        // Keep the original settings location for upgrades from Naga.
+        let dir = std.path.join(std.sys.Env.var("HOME") ?? "", "Library/Application Support/Naga")
+        std.sys.Fs.make_dir_all(dir)?
+        path = std.path.join(dir,"profiles.json")
+        if std.sys.Fs.exists(path)? {
+            let json = std.sys.Fs.read_text(path) ?? ""
+            let c: Option<Config> = (try std.json.decode(json)).ok()
+            if c is .Some(saved) {
+                if valid(saved) { config = saved.clone() } else { note = "Invalid settings. Changes will be temporary." }
+            } else { note = "Unreadable settings. Changes will be temporary." }
+            if !note.is_empty() { path = "" }
+        }
+    }
+    provide { Mac,HID,Quartz,Pad } {
+        if smoke {
+            std.sys.Fs.make_dir_all("design")?
+            let tmp = std.r#test.TempDir.with_prefix("opennaga-smoke")?
+            defer { let _ = std.r#test.TempDir.close(move tmp) ?? () }
+            let test_path = std.path.join(tmp.path(),"profiles.json")
+            launch(config,test_path,true,note)
+            let data = std.sys.Fs.read_text(test_path) ?? ""
+            let restored: Config = std.json.decode(data) ?? defaults()
+            assert valid(restored) && restored.light && restored.plate == 7
+            assert restored.profiles[0].bindings[3].action == 2
+            std.sys.Stdio.eprintln("Saved and reloaded temporary profile")
+        } else { launch(config,path,false,note) }
+    }
+}

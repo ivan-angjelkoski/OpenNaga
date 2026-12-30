@@ -1,0 +1,359 @@
+namespace opennaga
+
+priv extern service Quartz {
+    fn listen() -> bool = "CGPreflightListenEventAccess"
+    fn ask_listen() -> bool = "CGRequestListenEventAccess"
+    fn post_access() -> bool = "CGPreflightPostEventAccess"
+    fn ask_post() -> bool = "CGRequestPostEventAccess"
+    fn tap(place: u32, order: u32, opts: u32, mask: u64, callback: std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>, ctx: u64) -> u64 = "CGEventTapCreate"
+    fn enabled(port: u64) -> bool = "CGEventTapIsEnabled"
+    fn invalidate(port: u64) = "CFMachPortInvalidate"
+    fn source(alloc: u64, port: u64, order: u64) -> u64 = "CFMachPortCreateRunLoopSource"
+    fn main_loop() -> u64 = "CFRunLoopGetMain"
+    fn add(loop_ref: u64, source: u64, mode: u64) = "CFRunLoopAddSource"
+    fn remove(loop_ref: u64, source: u64, mode: u64) = "CFRunLoopRemoveSource"
+    fn field(event: u64, key: u32) -> u64 = "CGEventGetIntegerValueField"
+    fn set_field(event: u64, key: u32, n: u64) = "CGEventSetIntegerValueField"
+    fn key(source: u64, code: u16, down: bool) -> u64 = "CGEventCreateKeyboardEvent"
+    fn read_flags(event: u64) -> u64 = "CGEventGetFlags"
+    fn key_state(source: u32, code: u16) -> bool = "CGEventSourceKeyState"
+    fn flags(event: u64, flags: u64) = "CGEventSetFlags"
+    fn post(place: u32, event: u64) = "CGEventPost"
+    fn hid_event(event: u64) -> u64 = "CGEventCopyIOHIDEvent"
+    fn sender(event: u64) -> u64 = "IOHIDEventGetSenderID"
+    fn children(s: u32, plane: std.ffi.CStr, opts: u32, @ptr mut iter: [u32]) -> i32 = "IORegistryEntryCreateIterator"
+    fn elements(d: u64, match_dict: u64, opts: u32) -> u64 = "IOHIDDeviceCopyMatchingElements"
+    fn usage(el: u64) -> u32 = "IOHIDElementGetUsage"
+    fn page(el: u64) -> u32 = "IOHIDElementGetUsagePage"
+    fn value(d: u64, el: u64, @ptr mut result: [u64]) -> i32 = "IOHIDDeviceGetValue"
+    fn integer(val: u64) -> i64 = "IOHIDValueGetIntegerValue"
+    fn timestamp(val: u64) -> u64 = "IOHIDValueGetTimeStamp"
+    fn count(array: u64) -> u64 = "CFArrayGetCount"
+    fn at(array: u64, index: u64) -> u64 = "CFArrayGetValueAtIndex"
+}
+
+priv struct Session {
+    tap: u64 = 0
+    source: u64 = 0
+    ctx: u64 = 0
+    error: u64 = 0
+}
+
+priv fn number(n: u64) -> u64 needs { Mac } {
+    send(Mac.cls(c"NSNumber"), c"numberWithUnsignedLongLong:", n)
+}
+
+priv fn item(array: u64, i: u64) -> u64 needs { Mac } {
+    send(array, c"objectAtIndex:", i)
+}
+
+priv fn value_at(array: u64, i: u64) -> u64 needs { Mac } {
+    get(item(array,i), c"unsignedLongLongValue")
+}
+
+priv fn put(array: u64, i: u64, n: u64) needs { Mac } {
+    let _ = Mac.two(array,Mac.sel(c"replaceObjectAtIndex:withObject:"),i,number(n))
+}
+
+priv fn append(array: u64, obj: u64) needs { Mac } {
+    let _ = send(array, c"addObject:", obj)
+}
+
+priv fn tag_sender(ids: u64, s: u32) needs { Mac, HID } {
+    let v: Vec<u64> = [0]
+    if HID.identifier(s,mut v.items.slice_mut(0,1)) == 0 { append(ids,number(v[0])) }
+}
+
+priv fn add_device(ctx: u64, s: u32) needs { Mac, HID, Quartz } {
+    let ids = item(ctx,5)
+    tag_sender(ids,s)
+    let it: Vec<u32> = [0]
+    if Quartz.children(s,c"IOService",1,mut it.items.slice_mut(0,1)) == 0 {
+        while true {
+            let child = HID.next(it[0])
+            if child == 0 { break }
+            tag_sender(ids,child)
+            let _ = HID.drop_io(child)
+        }
+        let _ = HID.drop_io(it[0])
+    }
+    let dev = HID.create(0,s)
+    if dev == 0 { return }
+    if HID.open(dev,0) != 0 {
+        HID.release(dev)
+        return
+    }
+    append(item(ctx,4),number(dev))
+}
+
+// If macOS omits sender metadata, require the exact physical element to be
+// down on the Trinity. Consume a given HID transition only once.
+priv fn physical(ctx: u64, index: u64, pair: bool) -> bool needs { Mac, HID, Quartz } {
+    let list = item(ctx,4)
+    let page: u32 = if pair { 9 } else { 7 }
+    let usage = if pair { index + 4 } else if index < 10 { index + 30 } else { index + 35 }
+    for i in 0..get(list,c"count") {
+        let dev = value_at(list,i)
+        let elems = Quartz.elements(dev,0,0)
+        if elems == 0 { continue }
+        defer HID.release(elems)
+        for j in 0..Quartz.count(elems) {
+            let el = Quartz.at(elems,j)
+            if Quartz.page(el) != page || Quartz.usage(el).to_u64() != usage { continue }
+            let v: Vec<u64> = [0]
+            if Quartz.value(dev,el,mut v.items.slice_mut(0,1)) != 0 || v[0] == 0 || Quartz.integer(v[0]) == 0 { continue }
+            let stamp = Quartz.timestamp(v[0])
+            let stamps = item(ctx,6)
+            if value_at(stamps,index) == stamp { continue }
+            put(stamps,index,stamp)
+            return true
+        }
+    }
+    false
+}
+
+priv fn input_index(pair: bool, code: u64) -> Option<u64> {
+    if pair {
+        if code == 3 || code == 4 { return .Some(code - 3) }
+        return .None
+    }
+    let codes: Vec<u64> = [18,19,20,21,23,22,26,28,25,29,27,24]
+    let keypad: Vec<u64> = [83,84,85,86,87,88,89,91,92,82,78,69]
+    for i in 0..codes.len() { if codes[i] == code || keypad[i] == code { return .Some(i) } }
+    .None
+}
+
+// Context is a retained Foundation array, never a borrowed Blood address.
+// Positions are plate, mask, held bits, pending buttons, devices, sender IDs,
+// and last consumed physical timestamps. It lives on the main run loop.
+priv fn handle_event(kind: u32, event: u64, ctx: u64) -> u64 needs { Mac, HID, Quartz, Pad } {
+    let pair = kind == 25 || kind == 26
+    if !pair && kind != 10 && kind != 11 { return event }
+    if event == 0 || ctx == 0 || Quartz.field(event,42) == 1312900929 { return event }
+    let .Some(index) = input_index(pair,Quartz.field(event,if pair { 3 } else { 9 })) else { return event }
+    let up = kind == 26 || kind == 11
+    let held = value_at(ctx,2)
+    let plate = value_at(ctx,0)
+    let bit: u64 = 1 << index
+    let held_bit = if pair { bit * 4096 } else { bit }
+    if up && held & held_bit == 0 { return event }
+    if !up && (pair != (plate == 2) || index >= plate) { return event }
+    if !pair { return filter_pad(ctx,index,up,event) }
+    let hid = Quartz.hid_event(event)
+    let sender = if hid != 0 { Quartz.sender(hid) } else { 0 }
+    if hid != 0 { HID.release(hid) }
+    route(ctx,index,pair,up,sender,event)
+}
+
+priv fn route(ctx: u64, index: u64, pair: bool, up: bool, sender: u64, event: u64) -> u64 needs { Mac, HID, Quartz } {
+    let held = value_at(ctx,2)
+    let bit: u64 = 1 << index
+    let held_bit = if pair { bit * 4096 } else { bit }
+    if sender != 0 {
+        if !Mac.bool_arg(item(ctx,5),Mac.sel(c"containsObject:"),number(sender)) { return event }
+    } else if !up && !physical(ctx,index,pair) {
+        if !pair && Quartz.field(event,8) != 0 && held & held_bit != 0 { return 0 }
+        return event
+    }
+    if up {
+        if held & held_bit == 0 { return event }
+        put(ctx,2,held - held_bit)
+        return 0
+    }
+    if held & held_bit != 0 { return 0 }
+    if !pair && Quartz.field(event,8) != 0 { return event }
+    let queue = item(ctx,3)
+    if get(queue,c"count") >= 64 { return event }
+    append(queue,number(index))
+    if value_at(ctx,1) & bit == 0 { return event }
+    put(ctx,2,held + held_bit)
+    0
+}
+
+@c_fn("opennaga_filter")
+pub fn filter_event(_proxy: u64, kind: u32, event: u64, ctx: u64) -> u64 {
+    provide { Mac, HID, Quartz, Pad } {
+        return handle_event(kind,event,ctx)
+    }
+}
+
+priv fn stop(mut session: Session) needs { Mac, HID, Quartz, Pad } {
+    if session.source != 0 {
+        Quartz.remove(Quartz.main_loop(),session.source,ns("kCFRunLoopDefaultMode"))
+        HID.release(session.source)
+    }
+    if session.tap != 0 {
+        Quartz.invalidate(session.tap)
+        HID.release(session.tap)
+    }
+    if session.ctx != 0 {
+        release_pad(session.ctx)
+        let devs = item(session.ctx,4)
+        for i in 0..get(devs,c"count") {
+            let d = value_at(devs,i)
+            let _ = HID.close(d,0)
+            HID.release(d)
+        }
+        let _ = get(session.ctx,c"release")
+    }
+    session = Session {}
+}
+
+priv fn input_context(plate: u64, bits: u64) -> u64 needs { Mac, Pad } {
+    let ctx = get(Mac.cls(c"NSMutableArray"),c"new")
+    append(ctx,number(plate))
+    append(ctx,number(bits))
+    append(ctx,number(0))
+    for _i in 0..6 { append(ctx,make(c"NSMutableArray")) }
+    for _i in 0..12 {
+        append(item(ctx,6),number(0))
+        append(item(ctx,8),number(0))
+    }
+    append(ctx,number(0))
+    let scale: Vec<u32> = [1,1]
+    let _ = Pad.timebase(mut scale.items.slice_mut(0,2))
+    append(ctx,number(scale[0].to_u64()))
+    append(ctx,number(scale[1].to_u64()))
+    ctx
+}
+
+priv fn start(plate: u64, bits: u64, prompt: bool) -> Session needs { Mac, HID, Quartz, Pad } {
+    if device_id() == 0 { return Session { error: 1 } }
+    if !Quartz.listen() {
+        if prompt { let _ = Quartz.ask_listen() }
+        return Session { error: 2 }
+    }
+    if !Quartz.post_access() {
+        if prompt { let _ = Quartz.ask_post() }
+        return Session { error: 3 }
+    }
+    let ctx = input_context(plate,bits)
+    let session = Session { ctx }
+    let group = mouse()
+    if group == 0 {
+        stop(mut session)
+        return Session { error: 1 }
+    }
+    let location = property(group,"LocationID")
+    let _ = HID.drop_io(group)
+    for s in devices() {
+        if location != 0 && property(s,"LocationID") == location {
+            if plate == 2 && property(s,"PrimaryUsage") == 2 {
+                add_device(ctx,s)
+            } else if plate != 2 && property(s,"PrimaryUsage") == 6 {
+                let _ = attach_pad(ctx,s)
+            }
+        }
+        let _ = HID.drop_io(s)
+    }
+    if plate != 2 && get(item(ctx,7),c"count") != 2 {
+        stop(mut session)
+        return Session { error: 4 }
+    }
+    let events: u64 = if plate == 2 { (1 << 25) | (1 << 26) } else { (1 << 10) | (1 << 11) }
+    session.tap = Quartz.tap(1,0,0,events,HID.handler(),ctx)
+    if session.tap != 0 {
+        session.source = Quartz.source(0,session.tap,0)
+        if session.source != 0 {
+            Quartz.add(Quartz.main_loop(),session.source,ns("kCFRunLoopDefaultMode"))
+            return session
+        }
+    }
+    stop(mut session)
+    Session { error: 3 }
+}
+
+// Arrow keys carry both numeric-pad and secondary-function flags on Mac.
+// Mission Control also needs a real Control transition around the arrows.
+priv fn key_event(code: u64, down: bool, flags: u64) -> u64 needs { Quartz } {
+    let e = Quartz.key(0,code.to_u16(),down)
+    if e != 0 {
+        Quartz.flags(e,flags)
+        Quartz.set_field(e,42,1312900929)
+    }
+    e
+}
+
+priv fn chord_events(k: Chord, control_held: bool) -> Vec<u64> needs { Quartz } {
+    let list: Vec<u64> = []
+    let arrow = k.key >= 123 && k.key <= 126
+    let press_control = arrow && k.mods == 2 && !control_held
+    let modifiers = k.mods * 0x20000
+    let flags = if arrow { modifiers | 0x200000 | 0x800000 } else { modifiers }
+    if press_control { list.push(key_event(59,true,0x40001)) }
+    list.push(key_event(k.key,true,flags))
+    list.push(key_event(k.key,false,flags))
+    if press_control { list.push(key_event(59,false,0)) }
+    list
+}
+
+priv fn post(k: Chord) -> bool needs { Quartz, HID } {
+    if !Quartz.post_access() || k.key > 127 || k.mods > 15 { return false }
+    let events = chord_events(k,Quartz.key_state(1,59) || Quartz.key_state(1,62))
+    defer {
+        for j in 0..events.len() { if events[j] != 0 { HID.release(events[j]) } }
+    }
+    if events.contains(0) { return false }
+    for i in 0..events.len() {
+        if i > 0 && events.len() == 4 { let _ = HID.delay(6000) }
+        Quartz.post(0,events[i])
+    }
+    true
+}
+
+test "Spaces emits Control down, native arrow pair and Control up without Option" {
+    provide { Quartz,HID } {
+        for i in 1..3 {
+            let k = preset(i).steps[0]
+            let events = chord_events(k,false)
+            defer { for event in events { HID.release(event) } }
+            assert events.len() == 4 && !events.contains(0)
+            assert Quartz.field(events[0],9) == 59
+            assert Quartz.read_flags(events[0]) & 0x40000 != 0
+            for j in 1..3 {
+                assert Quartz.field(events[j],9) == k.key
+                assert Quartz.read_flags(events[j]) == 0xa40000
+                assert Quartz.read_flags(events[j]) & 0x80000 == 0
+            }
+            assert Quartz.field(events[3],9) == 59 && Quartz.read_flags(events[3]) == 0
+            let held = chord_events(k,true)
+            defer { for event in held { HID.release(event) } }
+            assert held.len() == 2
+        }
+    }
+}
+
+test "Trinity side inputs exclude primary clicks and other keys" {
+    assert input_index(true,0).is_none()
+    assert input_index(false, 0).is_none()
+    assert input_index(true,3) == .Some(0)
+    assert input_index(false,24) == .Some(11)
+}
+
+test "native callback rejects unrelated input and tracks paired releases" {
+    provide { Mac, HID, Quartz, Pad } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let ctx = input_context(12,3)
+        defer { let _ = get(ctx,c"release") }
+        append(item(ctx,5),number(1234))
+        let first = Quartz.key(0,18,true)
+        assert first != 0
+        defer HID.release(first)
+        // Local Core Graphics objects only. No event tap and no posts.
+        assert filter_event(0,10,first,ctx) == first
+        assert route(ctx,0,false,false,9876,first) == first
+        assert route(ctx,0,false,false,1234,first) == 0
+        assert route(ctx,0,false,false,1234,first) == 0
+        assert get(item(ctx,3),c"count") == 1
+        assert route(ctx,0,false,true,9876,first) == first
+        assert route(ctx,0,false,true,1234,first) == 0
+        assert value_at(ctx,2) == 0
+        assert route(ctx,4,false,false,1234,first) == first
+        assert route(ctx,1,true,false,1234,first) == 0
+        assert route(ctx,1,true,true,1234,first) == 0
+        assert value_at(ctx,2) == 0
+        Quartz.set_field(first,42,1312900929)
+        assert filter_event(0,10,first,ctx) == first
+    }
+}
