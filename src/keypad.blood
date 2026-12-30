@@ -200,7 +200,10 @@ priv fn filter_pad(ctx: u64, i: u64, up: bool, event: u64) -> u64 needs { Mac, H
     let held = value_at(ctx,2)
     let matched = held & bit != 0 && value_at(item(ctx,25),i) == code
     let ordinary = item(ctx,26)
-    if up && !matched { return event }
+    if up && !matched {
+        if value_at(ordinary,i) == code { put(ordinary,i,0) }
+        return event
+    }
     // Repeats belong to the original press, even after a profile change.
     if !pair && !up && Quartz.field(event,8) != 0 {
         return if matched && value_at(ordinary,i) != code { 0 } else { event }
@@ -226,7 +229,7 @@ priv fn filter_pad(ctx: u64, i: u64, up: bool, event: u64) -> u64 needs { Mac, H
         }
         if attempt < 4 && get(item(ctx,7),c"count") > 0 { let _ = HID.delay(500) }
     }
-    if matched { put(ordinary,i,if up { 0 } else { code }) }
+    if !pair { put(ordinary,i,if up { 0 } else { code }) }
     event
 }
 

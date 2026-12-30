@@ -217,3 +217,22 @@ test "only install over a blank mapping and only clear our unchanged mapping" {
         assert !same_mapping(0,installed)
     }
 }
+
+test "deferred native change completes on release and failed installs retry" {
+    provide { Mac,HID,Quartz } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let keys: Vec<u64> = Vec.filled(12,0)
+        keys[3] = 0xe6
+        let map = NativeKeys { requested: keys.clone(),installed: 8 }
+        let empty: Vec<u64> = Vec.filled(12,0)
+        assert update_native(mut map,empty,8) && map.deferred
+        assert update_native(mut map,empty,0) && !map.deferred && map.installed == 0
+        // An empty ledger path refuses before creating a real HID client.
+        assert !update_native(mut map,keys,0)
+        assert map.retry != 0 && map.attempts == 1 && map.installed == 0
+        map.retry = 1
+        assert !update_native(mut map,keys,0) && map.attempts == 2
+        assert update_native(mut map,empty,0) && map.retry == 0
+    }
+}

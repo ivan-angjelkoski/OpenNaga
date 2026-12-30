@@ -94,8 +94,19 @@ pub fn detect_login(_self: u64, _cmd: u64, _notification: u64) {
         let manager = get(Mac.cls(c"NSAppleEventManager"),c"sharedAppleEventManager")
         let event = get(manager,c"currentAppleEvent")
         let reason = get(send(event,c"paramDescriptorForKeyword:",0x70726474),c"enumCode")
-        if reason == 0x6c676974 || reason == 0x73766974 { put(lifecycle(),2,1) }
+        // Check both keyAEPropData and the login/service event parameters.
+        if reason == 0x6c676974 || reason == 0x73766974 ||
+            send(event,c"paramDescriptorForKeyword:",0x6c676974) != 0 ||
+            send(event,c"paramDescriptorForKeyword:",0x73766974) != 0 { put(lifecycle(),2,1) }
     }
+}
+
+// AppKit asks this while handling the open-application Apple event. Some
+// launchers deliver it after the initial launch notifications.
+@c_fn("opennaga_untitled")
+pub fn open_untitled(receiver: u64, cmd: u64, sender: u64) -> bool {
+    detect_login(receiver,cmd,sender)
+    false
 }
 
 priv fn install_lifecycle(app: u64, ledger: str) -> u64 needs { Mac } {
@@ -108,6 +119,8 @@ priv fn install_lifecycle(app: u64, ledger: str) -> u64 needs { Mac } {
     assert cls != 0
     assert Mac.method(cls,Mac.sel(c"applicationWillTerminate:"),Mac.quit_callback(),c"v@:@")
     assert Mac.method(cls,Mac.sel(c"applicationWillFinishLaunching:"),Mac.launch_callback(),c"v@:@")
+    assert Mac.method(cls,Mac.sel(c"applicationDidFinishLaunching:"),Mac.launch_callback(),c"v@:@")
+    assert Mac.bool_method(cls,Mac.sel(c"applicationShouldOpenUntitledFile:"),Mac.untitled_callback(),c"B@:@")
     Mac.register_class(cls)
     let delegate = get(cls,c"new")
     let _ = send(app,c"setDelegate:",delegate)

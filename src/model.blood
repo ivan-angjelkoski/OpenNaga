@@ -199,3 +199,12 @@ test "old profiles load paused and remapping intent survives restart" {
     let restored: Config = std.json.decode(std.json.encode(c)) ?? defaults()
     assert restored.remapping && restored.plate == 12
 }
+
+test "malformed or newer settings cannot silently replace a profile" {
+    let bad: Option<Config> = (try std.json.decode("{")).ok()
+    assert bad.is_none()
+    let c = defaults()
+    c.version = 2
+    let restored: Config = std.json.decode(std.json.encode(c)) ?? defaults()
+    assert !valid(restored)
+}

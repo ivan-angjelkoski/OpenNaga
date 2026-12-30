@@ -145,8 +145,9 @@ priv fn pulse(ctx: u64) needs { Mac,HID,Quartz,Pad } {
         return
     }
     if disabled {
+        let _ = get(item(ctx,3),c"removeAllObjects")
         let retry = value_at(ctx,22)
-        if now < retry+250000000 { return }
+        if retry != 0 && now < retry+250000000 { return }
         reset_work(ctx)
         if now > retry+10000000000 { put(ctx,23,0) }
         if value_at(ctx,23) >= 3 {
@@ -246,4 +247,29 @@ test "automatic recovery backs off and leaves permission decisions to the user" 
     assert !retryable(2) && !retryable(3) && !retryable(0)
     assert retry_delay(1) == retry_delay(0)*2
     assert retry_delay(99) == 16000000000
+}
+
+test "a replacement press cancels a pending macro and a stall discards old work" {
+    provide { Mac,HID,Quartz,Pad } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let ctx = input_context(2,1)
+        defer { let _ = get(ctx,c"release") }
+        let c = defaults()
+        c.profiles[0].bindings[0] = preset(18)
+        configure_buttons(ctx,c,0,0)
+        let w = idle_work()
+        w.pending = [Chord {key: 8,mods: 8},Chord {key: 9,mods: 8}]
+        assert step_macro(mut w,100).is_some()
+        assert step_macro(mut w,200).is_none()
+        store_work(ctx,w)
+        append(item(ctx,3),number(0))
+        assert dispatch_buttons(ctx,201)
+        assert read_work(ctx).pending.is_empty()
+        store_work(ctx,w)
+        put(ctx,16,1)
+        append(item(ctx,3),number(0))
+        pulse(ctx)
+        assert get(item(ctx,3),c"count") == 0 && read_work(ctx).pending.is_empty()
+    }
 }

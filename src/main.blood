@@ -85,6 +85,7 @@ priv fn sync_input(mut a: App) needs { Mac,HID,Quartz,Pad } {
         put(a.session.ctx,0,a.config.plate)
         let desired = native_keys(a.config,a.active)
         let pressed = physically_down(a.session.ctx)
+        let retry = a.session.mapping.retry != 0
         if !update_native(mut a.session.mapping,desired,pressed) {
             if a.session.mapping.cleanup_failed {
                 pause(mut a)
@@ -94,6 +95,10 @@ priv fn sync_input(mut a: App) needs { Mac,HID,Quartz,Pad } {
                 return
             }
             a.note = "Native modifiers unavailable. Using shortcut events."
+            a.dirty = true
+        } else if retry && a.session.mapping.installed != 0 {
+            a.note = "Native modifier mapping restored."
+            a.dirty = true
         }
         configure_buttons(a.session.ctx,a.config,a.active,a.session.mapping.installed)
     }
@@ -168,7 +173,7 @@ priv fn enable(mut a: App, prompt: bool) needs { Mac, HID, Quartz, Pad } {
         1 => if a.config.remapping { "Remapping will resume when the Trinity connects." } else { "Connect one Naga Trinity." }
         2 => "Allow Input Monitoring for OpenNaga, then quit and reopen the app."
         3 => "Allow Accessibility for OpenNaga, then try Enable remapping again."
-        4 => "Could not open both Trinity keypad interfaces. Reconnect the mouse and retry."
+        4 => "Could not open the Trinity input interfaces. Reconnect the mouse and retry."
         _ => if a.config.plate == 2 { "Remapping enabled." } else { "Keypad connected. Remapping enabled." }
     }
     schedule_retry(mut a)

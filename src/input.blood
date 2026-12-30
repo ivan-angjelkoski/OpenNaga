@@ -237,11 +237,7 @@ priv fn start(plate: u64, bits: u64, prompt: bool) -> Session needs { Mac, HID, 
             for mode in tap_modes() { Quartz.add(Quartz.main_loop(),session.source,ns(mode)) }
             put(ctx,19,session.tap)
             session.timer = install_timer(ctx)
-            if session.activity != 0 {
-        let _ = send(get(Mac.cls(c"NSProcessInfo"),c"processInfo"),c"endActivity:",session.activity)
-        let _ = get(session.activity,c"release")
-    }
-    if session.timer != 0 {
+            if session.timer != 0 {
                 let info = get(Mac.cls(c"NSProcessInfo"),c"processInfo")
                 session.activity = get(Mac.two(info,Mac.sel(c"beginActivityWithOptions:reason:"),0xefffff,ns("Remapping Trinity buttons")),c"retain")
                 return session

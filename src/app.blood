@@ -143,9 +143,22 @@ priv fn launch(config: Config, path: str, ledger: str, smoke: bool, note: str) n
     if !smoke { a.recovering = !recover_native(ledger) }
     if !smoke && a.config.remapping { enable(mut a,false) }
     assert drain(mut a)
-    if smoke || value_at(lifecycle(),2) == 0 || a.session.error == 2 || a.session.error == 3 { show(window) }
+    let running = true
+    if !smoke && a.login == 1 {
+        // Let the launch Apple event arrive before deciding whether to focus.
+        for _i in 0..6 {
+            running = pump(app,mut a,0.03)
+            if !running || value_at(lifecycle(),2) != 0 { break }
+        }
+    }
+    if running && (smoke || value_at(lifecycle(),2) == 0 || a.session.error == 2 || a.session.error == 3) { show(window) }
     if smoke {
         check_layouts()
+        let ctx = input_context(12,0)
+        attach_session(ctx)
+        let _ = send(delegate,c"applicationWillTerminate:",0)
+        assert value_at(ctx,21) == 1
+        let _ = get(ctx,c"release")
         assert image != 0 && login_service() != 0
         std.sys.Stdio.eprintln("Login service status ${a.login}")
         for _i in 0..6 { assert pump(app,mut a,0.03) }
@@ -194,7 +207,7 @@ priv fn launch(config: Config, path: str, ledger: str, smoke: bool, note: str) n
         std.sys.Stdio.eprintln("OpenNaga smoke passed · USB ${a.device}")
     } else {
         let next: u64 = 0
-        while !terminating(fd) {
+        while running && !terminating(fd) {
             let frame = get(Mac.cls(c"NSAutoreleasePool"),c"new")
             defer { let _ = get(frame,c"drain") }
             let now = std.perf.now_ns()
