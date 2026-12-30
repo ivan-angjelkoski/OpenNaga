@@ -57,7 +57,8 @@ fi
 ln -s /Applications "$stage/Applications"
 
 # Older macOS releases use hdiutil for creating disk images.
-if diskutil image create from --help 2>&1 | grep -q -- '--volumeName'; then
+disk_help=$(diskutil image create from --help 2>&1 || true)
+if [[ "$disk_help" == *--volumeName* ]]; then
   diskutil image create from --format ULFO --volumeName OpenNaga "$stage" "$image"
 else
   hdiutil create -fs APFS -format ULFO -volname OpenNaga -srcfolder "$stage" "$image"
@@ -92,6 +93,8 @@ cmp "$app/Contents/MacOS/OpenNaga" "$work/OpenNaga.app/Contents/MacOS/OpenNaga"
 if [[ $mode == --release ]]; then
   spctl --assess --type execute --verbose=2 "$work/OpenNaga.app"
 fi
+# Exercise the copied binary, including hardened runtime in release builds.
+(cd "$work" && ./OpenNaga.app/Contents/MacOS/OpenNaga --smoke)
 hdiutil detach "$mountpoint"
 mounted=0
 (cd "$work" && shasum -a 256 "$name.dmg" > "$name.dmg.sha256")

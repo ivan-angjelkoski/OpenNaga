@@ -1,0 +1,37 @@
+name: Check OpenNaga
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood 0.0.25 and its standard library
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fLSs --retry 3 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz
+          echo 'd480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566  blood.tar.gz' | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf blood.tar.gz -C toolchain
+          test -s toolchain/std-store/sysroot.k2
+          toolchain/blood --version
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+
+      - name: Test Blood and smoke test the copied preview
+        run: |
+          blood test --engine native
+          blood check
+          blood lint
+          ./package-dmg.sh --preview
+          (cd dist && shasum -a 256 -c *-preview.dmg.sha256)
