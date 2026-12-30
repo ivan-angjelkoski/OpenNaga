@@ -63,8 +63,13 @@ priv fn trinity_keypad(service: u64, location: u64) -> bool needs { Mac,HID } {
 // replace a pre-existing map, or clear a map someone changed while running.
 priv fn map_matches(service: u64, expected: u64) -> bool needs { Mac,HID } {
     let current = HID.service_get(service,ns("UserKeyMapping"))
+    defer { if current != 0 { HID.release(current) } }
+    same_mapping(current,expected)
+}
+
+priv fn same_mapping(current: u64, expected: u64) -> bool needs { Mac } {
     if current == 0 { return expected == 0 }
-    defer HID.release(current)
+    if !Mac.bool_arg(current,Mac.sel(c"isKindOfClass:"),Mac.cls(c"NSArray")) { return false }
     if expected == 0 { return get(current,c"count") == 0 }
     Mac.bool_arg(current,Mac.sel(c"isEqual:"),expected)
 }
@@ -181,5 +186,25 @@ test "switching profiles waits for release before changing a held native mapping
         assert map.installed == 8 && map.deferred
         assert update_native(mut map,keys,8)
         assert !map.deferred && map.installed == 8
+    }
+}
+
+test "only install over a blank mapping and only clear our unchanged mapping" {
+    provide { Mac } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let keys: Vec<u64> = Vec.filled(12,0)
+        assert same_mapping(0,0) && same_mapping(make_map(keys),0)
+        assert !same_mapping(ns("unexpected"),0)
+        keys[3] = 0xe6
+        let installed = make_map(keys)
+        assert !same_mapping(installed,0)
+        assert same_mapping(installed,make_map(keys))
+        keys[3] = 0xe2
+        assert !same_mapping(make_map(keys),installed)
+        keys[3] = 0xe6
+        keys[2] = 0xe0
+        assert !same_mapping(make_map(keys),installed)
+        assert !same_mapping(0,installed)
     }
 }
