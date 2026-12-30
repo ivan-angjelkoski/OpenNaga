@@ -1,0 +1,114 @@
+name: Build OpenNaga DMG
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    environment: ${{ github.event_name == 'push' && 'release' || 'preview' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check architecture and release tag
+        run: |
+          test "$(uname -m)" = arm64
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF_NAME" = "v$(plutil -extract CFBundleShortVersionString raw Info.plist)"
+          fi
+
+      - name: Install Blood 0.0.25 and its standard library
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fLSs --retry 3 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz
+          echo 'd480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566  blood.tar.gz' | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf blood.tar.gz -C toolchain
+          test -s toolchain/std-store/sysroot.k2
+          toolchain/blood --version
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+
+      - name: Test and package a local preview
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          blood test --engine native
+          blood check
+          blood lint
+          ./package-dmg.sh --preview
+
+      - name: Load signing credentials in a temporary Keychain
+        if: github.event_name == 'push'
+        env:
+          CERTIFICATE: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -eu
+          : "${CERTIFICATE:?Configure the release environment signing secrets first}"
+          umask 077
+          keychain="$RUNNER_TEMP/open-naga.keychain-db"
+          password=$(openssl rand -hex 32)
+          echo "::add-mask::$password"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          p12="$RUNNER_TEMP/signing.p12"
+          trap 'rm -f "$p12"' EXIT
+          printf '%s' "$CERTIFICATE" | base64 -D > "$p12"
+          security import "$p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" >/dev/null
+          xcrun notarytool store-credentials OpenNaga --keychain "$keychain" \
+            --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PASSWORD"
+
+      - name: Sign, notarize and verify release
+        if: github.event_name == 'push'
+        env:
+          OPENNAGA_DEVELOPER_ID: ${{ secrets.DEVELOPER_ID_NAME }}
+          OPENNAGA_NOTARY_PROFILE: OpenNaga
+          OPENNAGA_NOTARY_KEYCHAIN: ${{ runner.temp }}/open-naga.keychain-db
+        run: ./package-dmg.sh --release
+
+      - name: Remove temporary Keychain
+        if: always() && github.event_name == 'push'
+        run: |
+          keychain="$RUNNER_TEMP/open-naga.keychain-db"
+          if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: OpenNaga-arm64-${{ github.event_name == 'push' && 'release' || 'preview' }}
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: OpenNaga-arm64-release
+      - name: Create a draft for manual publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c *.dmg.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --draft --generate-notes --title "OpenNaga ${GITHUB_REF_NAME#v}" *.dmg *.dmg.sha256
