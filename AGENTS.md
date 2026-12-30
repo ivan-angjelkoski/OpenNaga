@@ -7,7 +7,7 @@ OpenNaga is a macOS menu bar utility for a wired Razer Naga Trinity (USB 1532:00
 - Run Blood 0.0.25 at the repository root. Keep `package.blood`, the FFI allowlist and framework links there. Application code lives in `src/` under the shared `opennaga` namespace. Use Blood's existing FFI for native APIs.
 - `src/app.blood` owns startup, the event loop, configuration loading and the smoke test. `src/model.blood` defines profiles, bindings, validation and defaults.
 - `src/mac.blood` provides AppKit runtime calls. `src/main.blood`, `src/ui.blood` and `src/settings.blood` render the editor. `src/login.blood` handles SMAppService.
-- `src/input.blood` and `src/keypad.blood` handle input filtering and numbered plates. `src/hid.blood` and `src/device.blood` handle device discovery and reports.
+- `src/input.blood` and `src/keypad.blood` handle input filtering and numbered plates. `src/shortcuts.blood` manages key selection and modifier transitions. Keep button releases paired with the key chosen at press time, including across changes to the active profile. `src/hid.blood` and `src/device.blood` handle device discovery and reports.
 - `assets/` contains app resources. `docs/` contains public screenshots and the [distribution plan](docs/distribution.md). Generated screenshots in `design/`, app bundles and `dist/` are local outputs.
 
 ## Build and test

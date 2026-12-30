@@ -7,15 +7,32 @@ priv fn run_buttons(mut a: App) needs { Mac, HID, Quartz, Pad } {
     while get(q,c"count") > 0 {
         let i = value_at(q,0)
         let _ = send(q,c"removeObjectAtIndex:",0)
+        // Queue entries 0..11 are presses and 16..27 are releases.
+        if i >= 16 && i < 28 {
+            let _ = change_held(mut a.session.held_keys,i-16,0)
+            continue
+        }
         if i >= a.config.plate { continue }
         let b = a.config.profiles[a.active].bindings[offset(a.config.plate)+i]
-        a.pending = b.steps.clone()
+        let key = held_key(b)
+        if key != 0 {
+            a.pending.clear()
+            if !Quartz.post_access() || !change_held(mut a.session.held_keys,i,key) {
+                pause(mut a)
+                a.note = "Modifier unavailable. Check Accessibility."
+                a.dirty = true
+                return
+            }
+        } else { a.pending = b.steps.clone() }
         a.step = 0
         a.due = 0
         a.note = "Button ${i+1}   ·   ${caption(b)}"
-        if yes(a.window,c"isKeyWindow") && !a.record && a.tab == 0 { select_button(mut a,i) }
+        if yes(a.window,c"isKeyWindow") && !a.record && !a.picking && a.tab == 0 { select_button(mut a,i) }
         a.dirty = true
     }
+    // A full queue can lose an up transition. Reconcile with the live HID state.
+    let pressed = physically_down(a.session.ctx)
+    release_modifiers(mut a.session.held_keys,pressed)
     if a.step < a.pending.len() && std.perf.now_ns() >= a.due {
         if !post(a.pending[a.step]) {
             pause(mut a)
@@ -29,6 +46,11 @@ priv fn run_buttons(mut a: App) needs { Mac, HID, Quartz, Pad } {
 }
 
 priv fn tick(mut a: App, check_device: bool) needs { Mac, HID, Quartz, Pad } {
+    if a.record && !yes(a.window,c"isKeyWindow") {
+        a.record = false
+        a.record_key = 0
+        a.dirty = true
+    }
     if check_device {
         let status = login_status()
         if status != a.login {
@@ -85,18 +107,23 @@ priv fn pump(app: u64, mut a: App, wait: f64) -> bool needs { Mac, HID, Quartz, 
     let date = Mac.real(Mac.cls(c"NSDate"),Mac.sel(c"dateWithTimeIntervalSinceNow:"),wait)
     let event = Mac.event(app,Mac.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),std.u64.MAX,date,ns("kCFRunLoopDefaultMode"),true)
     if event != 0 {
-        if get(event,c"type") == 10 && yes(a.window,c"isKeyWindow") {
+        let kind = get(event,c"type")
+        if kind == 12 && a.record && yes(a.window,c"isKeyWindow") {
+            record_flags(mut a,get(event,c"keyCode") % 65536,get(event,c"modifierFlags"))
+        }
+        if kind == 10 && yes(a.window,c"isKeyWindow") {
             let key = get(event,c"keyCode") % 65536
             let mods = get(event,c"modifierFlags")/131072%16
-            if a.record {
+            if (a.record || a.picking) && key == 53 {
                 a.record = false
-                if key != 53 && key <= 127 {
-                    if a.draft.action != 20 { a.draft = preset(19) }
-                    a.draft.steps.push(Chord { key,mods })
-                    a.note = "Apply to save your shortcut."
-                }
+                a.record_key = 0
+                a.picking = false
                 a.dirty = true
-                return true
+                return drain(mut a)
+            }
+            if a.record && key <= 127 {
+                choose_chord(mut a,Chord { key,mods })
+                return drain(mut a)
             }
             if mods == 8 && key == 12 { return false }
             if mods == 8 && key == 13 {
@@ -164,6 +191,28 @@ priv fn launch(config: Config, path: str, smoke: bool, note: str) needs { Mac, H
         click(mut a,101)
         assert a.config.plate == 12 && a.index == 1
         snapshot(a,"design/actual-grid.png")
+        click(mut a,103)
+        click(mut a,46)
+        assert a.picking
+        snapshot(a,"design/actual-keyboard.png")
+        click(mut a,261)
+        assert held_key(a.draft) == 61 && !a.picking
+        assert a.config.profiles[0].bindings[12].action == 0
+        click(mut a,43)
+        assert held_key(a.config.profiles[0].bindings[12]) == 61
+        snapshot(a,"design/actual-option.png")
+        click(mut a,46)
+        click(mut a,190)
+        click(mut a,324)
+        assert describe(a.draft.steps[0]) == "⌃ →"
+        click(mut a,41)
+        record_flags(mut a,61,0x80040)
+        assert a.record && a.record_key == 61
+        record_flags(mut a,61,0)
+        assert !a.record && held_key(a.draft) == 61
+        click(mut a,46)
+        click(mut a,46)
+        assert !a.picking && held_key(a.draft) == 61
         click(mut a,21)
         click(mut a,101)
         snapshot(a,"design/actual-ring.png")
@@ -230,6 +279,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.I
             let restored: Config = std.json.decode(data) ?? defaults()
             assert valid(restored) && restored.light && restored.plate == 7
             assert restored.profiles[0].bindings[3].action == 2
+            assert held_key(restored.profiles[0].bindings[12]) == 61
             std.sys.Stdio.eprintln("Saved and reloaded temporary profile")
         } else { launch(config,path,false,note) }
     }

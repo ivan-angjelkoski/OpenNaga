@@ -92,7 +92,12 @@ priv fn pull_pad(ctx: u64) needs { Mac, HID, Quartz, Pad } {
             let .Some(i) = thumb(usage) else { continue }
             let down = Quartz.integer(value) != 0
             if !pad_transition(ctx,port,i,down) { continue }
-            if i >= value_at(ctx,0) || !down { continue }
+            if i >= value_at(ctx,0) { continue }
+            if !down {
+                let releases = item(ctx,3)
+                if get(releases,c"count") < 64 { append(releases,number(16+i)) }
+                continue
+            }
             // mach_absolute_time on the HID value and CGEvent's nanoseconds
             // both use system uptime. Keep a single-use press for filtering.
             let ticks = Quartz.timestamp(value)

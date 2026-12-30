@@ -15,6 +15,9 @@ priv struct App {
     index: u64 = 0
     draft: Binding = Binding {}
     record: bool = false
+    record_key: u64 = 0
+    picking: bool = false
+    pick_mods: u64 = 0
     note: str = ""
     current: Vec<Option<u64>>
     original: Vec<Option<u64>>
@@ -44,7 +47,7 @@ priv fn redraw(a: App) needs { Mac } {
     pill(v,2,869.0,40.0,181.0,if on || (!connected && a.config.remapping) { "Pause remapping" } else { "Enable remapping" },!on)
     line(v,206.0,98.0,874.0,1.0,v.line)
     if a.tab == 0 || a.tab == 3 {
-        layout(v,a)
+        if a.picking { keyboard_picker(v,a) } else { layout(v,a) }
         inspector(v,a)
     } else { settings(v,a) }
     line(v,206.0,579.0,874.0,1.0,v.line)
@@ -59,6 +62,8 @@ priv fn redraw(a: App) needs { Mac } {
 priv fn select_button(mut a: App, i: u64) {
     a.index = i
     a.record = false
+    a.record_key = 0
+    a.picking = false
     a.draft = a.config.profiles[a.profile].bindings[offset(a.config.plate)+i].clone()
     if a.tab == 3 && a.draft.action != 20 { a.draft = preset(20) }
 }
@@ -146,6 +151,25 @@ priv fn act(mut a: App, id: u64, selection: u64) needs { Mac, HID, Quartz, Pad }
     a.dirty = true
     a.note = ""
     a.record = false
+    a.record_key = 0
+    if a.picking && id >= 190 && id < 194 {
+        let bits: Vec<u64> = [2,4,1,8]
+        let bit = bits[id-190]
+        if a.pick_mods & bit != 0 { a.pick_mods -= bit } else { a.pick_mods += bit }
+        return
+    }
+    if a.picking && id >= 200 && id <= 327 {
+        let key = id-200
+        let mods = if modifier_flags(key) != 0 { 0 } else { a.pick_mods }
+        choose_chord(mut a,Chord { key,mods })
+        return
+    }
+    if id == 46 {
+        a.picking = !a.picking
+        a.pick_mods = 0
+        return
+    }
+    a.picking = false
     if id == 1 { show(a.window) }
     else if id == 2 {
         if a.session.ctx != 0 || (a.device == 0 && a.config.remapping) {
@@ -200,7 +224,7 @@ priv fn act(mut a: App, id: u64, selection: u64) needs { Mac, HID, Quartz, Pad }
     } else if id >= 100 && id < 100 + a.config.plate { select_button(mut a,id-100) }
     else if id == 40 && selection < names().len() {
         a.draft = preset(selection)
-        if selection == 19 { a.record = true }
+        if selection == 19 { a.record = true; a.picking = true; a.pick_mods = 0 }
     } else if id == 41 {
         if a.draft.action == 20 && a.draft.steps.len() >= 8 { a.note = "Eight steps maximum." }
         else { a.record = true }
@@ -209,7 +233,7 @@ priv fn act(mut a: App, id: u64, selection: u64) needs { Mac, HID, Quartz, Pad }
         a.note = "Apply to restore the original button."
     } else if id == 43 {
         if a.draft.action >= 19 && a.draft.steps.is_empty() {
-            a.note = "Record a shortcut first."
+            a.note = "Choose or record a shortcut first."
             return
         }
         a.config.profiles[a.profile].bindings[offset(a.config.plate)+a.index] = a.draft.clone()
