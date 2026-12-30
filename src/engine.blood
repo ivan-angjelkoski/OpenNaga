@@ -86,7 +86,13 @@ priv fn dispatch_buttons(ctx: u64, now: u64) -> bool needs { Mac, HID, Quartz } 
                 release_modifiers(ctx,mut w.held_keys,0)
                 return false
             }
-        } else if !native { w.pending = b.steps.clone() }
+        } else if !native {
+            let .Some(steps) = playback(b) else {
+                replace_item(ctx,17,ns("${caption(b)} unavailable on this layout. Record a shortcut instead."))
+                continue
+            }
+            w.pending = steps.clone()
+        }
         put(ctx,18,i+1)
         if key != 0 {
             w.hold_start[i] = now
@@ -170,6 +176,12 @@ pub fn timer_pulse(_timer: u64, ctx: u64) {
 
 priv fn input_modes() -> Vec<str> {
     ["kCFRunLoopDefaultMode","NSEventTrackingRunLoopMode","NSModalPanelRunLoopMode"]
+}
+
+priv fn tap_modes() -> Vec<str> {
+    let modes = input_modes()
+    modes.push("OpenNagaInputWait")
+    modes
 }
 
 priv fn install_timer(ctx: u64) -> u64 needs { Mac,HID,Quartz } {

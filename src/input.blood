@@ -1,6 +1,12 @@
 namespace opennaga
 
 priv extern service Quartz {
+    fn layout_source() -> u64 = "TISCopyCurrentKeyboardLayoutInputSource"
+    fn layout_list(properties: u64, all: bool) -> u64 = "TISCreateInputSourceList"
+    fn input_property(source: u64, key: u64) -> u64 = "TISGetInputSourceProperty"
+    fn bytes(data: u64) -> u64 = "CFDataGetBytePtr"
+    fn keyboard_type() -> u8 = "LMGetKbdType"
+    fn translate(data: u64, code: u16, action: u16, mods: u32, keyboard: u32, opts: u32, @ptr mut state: [u32], max: u32, @ptr mut len: [u32], @ptr mut result: [u16]) -> i32 = "UCKeyTranslate"
     fn now() -> f64 = "CFAbsoluteTimeGetCurrent"
     fn secure() -> bool = "IsSecureEventInputEnabled"
     fn timer(alloc: u64, first: f64, interval: f64, flags: u64, order: i64, callback: std.ffi.CFn<fn(u64,u64)>, @ptr mut info: [u64]) -> u64 = "CFRunLoopTimerCreate"
@@ -125,7 +131,7 @@ priv fn stop(mut session: Session) needs { Mac, HID, Quartz, Pad } {
     }
     clear_native(mut session.mapping)
     if session.source != 0 {
-        for mode in input_modes() { Quartz.remove(Quartz.main_loop(),session.source,ns(mode)) }
+        for mode in tap_modes() { Quartz.remove(Quartz.main_loop(),session.source,ns(mode)) }
         HID.release(session.source)
     }
     if session.tap != 0 {
@@ -228,7 +234,7 @@ priv fn start(plate: u64, bits: u64, prompt: bool) -> Session needs { Mac, HID, 
     if session.tap != 0 {
         session.source = Quartz.source(0,session.tap,0)
         if session.source != 0 {
-            for mode in input_modes() { Quartz.add(Quartz.main_loop(),session.source,ns(mode)) }
+            for mode in tap_modes() { Quartz.add(Quartz.main_loop(),session.source,ns(mode)) }
             put(ctx,19,session.tap)
             session.timer = install_timer(ctx)
             if session.activity != 0 {
@@ -268,7 +274,8 @@ priv fn chord_events(k: Chord, control_held: bool) -> Vec<u64> needs { Quartz } 
     let arrow = k.key >= 123 && k.key <= 126
     let press_control = arrow && k.mods == 2 && !control_held
     let modifiers = k.mods * 0x20000
-    let flags = if arrow { modifiers | 0x200000 | 0x800000 } else { modifiers }
+    let function: Vec<u64> = [64,79,80,90,96,97,98,99,100,101,103,105,106,107,109,111,113,114,115,116,117,118,119,120,121,122]
+    let flags = if arrow { modifiers | 0xa00000 } else if function.contains(k.key) { modifiers | 0x800000 } else { modifiers }
     if press_control { list.push(key_event(59,true,0x40001)) }
     list.push(key_event(k.key,true,flags))
     list.push(key_event(k.key,false,flags))
@@ -276,7 +283,7 @@ priv fn chord_events(k: Chord, control_held: bool) -> Vec<u64> needs { Quartz } 
     list
 }
 
-priv fn post(k: Chord) -> bool needs { Quartz, HID } {
+priv fn post(k: Chord) -> bool needs { Mac,Quartz,HID } {
     if !Quartz.post_access() || k.key > 127 || k.mods > 15 { return false }
     let events = chord_events(k,Quartz.key_state(1,59) || Quartz.key_state(1,62))
     defer {
@@ -284,7 +291,7 @@ priv fn post(k: Chord) -> bool needs { Quartz, HID } {
     }
     if events.contains(0) { return false }
     for i in 0..events.len() {
-        if i > 0 && events.len() == 4 { let _ = HID.delay(6000) }
+        if i > 0 && events.len() == 4 { input_wait(6000) }
         Quartz.post(0,events[i])
     }
     true
@@ -317,4 +324,17 @@ test "Trinity side inputs exclude primary clicks and other keys" {
     assert input_index(false, 0).is_none()
     assert input_index(true,3) == .Some(0)
     assert input_index(false,24) == .Some(11)
+}
+
+test "Show Desktop and navigation key events retain the secondary function flag" {
+    provide { Quartz,HID } {
+        let keys: Vec<u64> = [preset(17).steps[0].key,115,119,122]
+        for key in keys {
+            let events = chord_events(Chord { key,mods: 0 },false)
+            for event in events {
+                assert Quartz.read_flags(event) & 0x800000 != 0
+                HID.release(event)
+            }
+        }
+    }
 }

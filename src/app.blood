@@ -83,8 +83,9 @@ priv fn pump(app: u64, mut a: App, wait: f64) -> bool needs { Mac, HID, Quartz, 
                 choose_chord(mut a,Chord { key,mods })
                 return drain(mut a)
             }
-            if mods == 8 && key == 12 { return false }
-            if mods == 8 && key == 13 {
+            let command = if mods == 8 { string(get(get(event,c"characters"),c"lowercaseString")) } else { "" }
+            if command == "q" { return false }
+            if command == "w" {
                 let _ = send(a.window,c"orderOut:",0)
                 return true
             }
@@ -144,6 +145,7 @@ priv fn launch(config: Config, path: str, ledger: str, smoke: bool, note: str) n
     assert drain(mut a)
     if smoke || value_at(lifecycle(),2) == 0 || a.session.error == 2 || a.session.error == 3 { show(window) }
     if smoke {
+        check_layouts()
         assert image != 0 && login_service() != 0
         std.sys.Stdio.eprintln("Login service status ${a.login}")
         for _i in 0..6 { assert pump(app,mut a,0.03) }

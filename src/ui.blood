@@ -168,7 +168,7 @@ priv fn inspector(v: Canvas, a: App) needs { Mac } {
     txt(v,800.0,219.0,240.0,"Action",13.0,v.ink,true)
     popup(v,40,797.0,242.0,257.0,names(),a.draft.action)
     let multi = a.draft.action == 20
-    txt(v,800.0,299.0,245.0,if multi { "Macro  ·  100 ms between steps" } else { "Shortcut" },13.0,v.ink,true)
+    txt(v,800.0,299.0,245.0,if multi { "Macro  ·  100 ms  ·  US positions" } else if a.draft.action == 19 { "Shortcut  ·  US key positions" } else { "Shortcut" },13.0,v.ink,true)
     let b = a.draft
     if multi {
         for i in 0..b.steps.len() {

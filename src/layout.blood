@@ -1,0 +1,86 @@
+namespace opennaga
+
+// Named presets follow the active Command layer. Custom chords and macros
+// retain their original physical key positions across layout switches.
+priv fn command_character(action: u64) -> u64 {
+    let targets: Vec<u64> = [99,118,120,122,122,97,91,93,116,119,52]
+    if action >= 6 && action <= 16 { targets[action-6] } else { 0 }
+}
+
+priv fn translated(data: u64, code: u64, keyboard: u32, modifiers: u32) -> u64 needs { Quartz } {
+    let dead: Vec<u32> = [0]
+    let length: Vec<u32> = [0]
+    let chars: Vec<u16> = [0,0,0,0]
+    let err = Quartz.translate(data,code.to_u16(),0,modifiers,keyboard,1,
+        mut dead.items.slice_mut(0,1),4,mut length.items.slice_mut(0,1),mut chars.items.slice_mut(0,4))
+    if err != 0 || length[0] != 1 { return 0 }
+    let c = chars[0].to_u64()
+    if c >= 65 && c <= 90 { c+32 } else { c }
+}
+
+priv fn resolve_command(action: u64, source: u64) -> Option<Chord> needs { Mac,Quartz } {
+    let target = command_character(action)
+    if target == 0 || source == 0 { return .None }
+    let layout = Quartz.input_property(source,ns("TISPropertyUnicodeKeyLayoutData"))
+    if layout == 0 { return .None }
+    let data = Quartz.bytes(layout)
+    if data == 0 { return .None }
+    let keyboard = Quartz.keyboard_type().to_u32()
+    // Carbon uses bit 0 for Command and bit 1 for Shift.
+    for code in 0..51 {
+        let ch = translated(data,code,keyboard,1)
+        if action == 16 {
+            if ch == target || translated(data,code,keyboard,3) == target {
+                return .Some(Chord { key: code,mods: 9 })
+            }
+        } else if ch == target && (action != 10 || translated(data,code,keyboard,3) == target) {
+            return .Some(Chord { key: code,mods: if action == 10 { 9 } else { 8 } })
+        }
+    }
+    .None
+}
+
+priv fn playback(b: Binding) -> Option<Vec<Chord>> needs { Mac,Quartz,HID } {
+    if command_character(b.action) == 0 { return .Some(b.steps.clone()) }
+    let source = Quartz.layout_source()
+    if source == 0 { return .None }
+    defer HID.release(source)
+    let .Some(chord) = resolve_command(b.action,source) else { return .None }
+    .Some([chord])
+}
+
+priv fn check_layouts() needs { Mac,Quartz,HID,std.sys.Stdio } {
+    let sources = Quartz.layout_list(0,true)
+    assert sources != 0
+    defer HID.release(sources)
+    let ids: Vec<str> = ["com.apple.keylayout.US","com.apple.keylayout.French","com.apple.keylayout.German","com.apple.keylayout.Dvorak"]
+    let checked: u64 = 0
+    for i in 0..Quartz.count(sources) {
+        let layout = Quartz.at(sources,i)
+        let id = string(Quartz.input_property(layout,ns("TISPropertyInputSourceID")))
+        if !ids.contains(id) { continue }
+        let data = Quartz.input_property(layout,ns("TISPropertyUnicodeKeyLayoutData"))
+        if data == 0 { continue }
+        let resolved: u64 = 0
+        for action in 6..17 {
+            if resolve_command(action,layout) is .Some(k) {
+                let plain = translated(Quartz.bytes(data),k.key,Quartz.keyboard_type().to_u32(),1)
+                assert plain == command_character(action) || action == 16
+                if id == "com.apple.keylayout.French" && action == 11 { assert k.key == 12 }
+                resolved += 1
+            } else { assert action == 12 || action == 13 || action == 16 }
+        }
+        std.sys.Stdio.eprintln("$id · $resolved of 11 named commands resolved")
+        checked += 1
+    }
+    assert checked > 0
+}
+
+test "missing layout data blocks letter presets and preserves custom chords" {
+    provide { Mac,Quartz,HID } {
+        for action in 6..17 { assert resolve_command(action,0).is_none() }
+        let custom = Binding { action: 19,steps: [Chord { key: 0,mods: 8 }] }
+        let steps = playback(custom) ?? []
+        assert steps.len() == 1 && steps[0].key == 0 && steps[0].mods == 8
+    }
+}
