@@ -2,7 +2,7 @@
 
 Customize a wired **Razer Naga Trinity** (USB `1532:0067`) on macOS. Assign thumb buttons to switch Spaces, record shortcuts or macros, and keep separate layouts for each app and side plate. OpenNaga runs in the menu bar and is written in Blood.
 
-**0.1.0 is a source preview** for Apple silicon targeting macOS 15 or later. [Build locally](#build-from-source) to try it. Signed downloads and in-app updates are [planned](docs/distribution.md).
+**0.1.0 is a source preview** for Apple silicon targeting macOS 15 or later. [Build locally](#build-from-source) to try it. You can also [build a preview DMG](docs/distribution.md#build-a-preview-dmg) locally or in GitHub Actions. Public downloads and in-app updates are [planned](docs/distribution.md).
 
 ![OpenNaga showing the two-button plate with Previous Space and Next Space](docs/device.png)
 
@@ -54,10 +54,12 @@ Smoke mode creates a temporary profile, captures the app's own window content un
 
 ## Native implementation
 
-- `mac.blood`, `ui.blood`, `settings.blood` and `main.blood` call AppKit through the Objective-C runtime directly from Blood. `app.blood` manages the native event loop and saved configuration.
-- `input.blood` uses a Blood @c_fn callback and a typed @c_symbol function pointer. It runs on the main run loop and passes a retained Foundation context to Core Graphics. The two-button layout uses an event tap limited to extra mouse buttons. It checks the sender and queues button indices. For numbered plates, a session keyboard tap filters mapped digit, minus and equals events only when a corresponding physical press was observed by a Trinity queue. The tap does not trigger actions. No raw input log or network service is used.
-- `keypad.blood` uses shared IOKit queues for the two keyboard interfaces of the same Trinity at the selected USB location. The standard Mac keyboard and the pointer stay open to macOS. Matching presses trigger on the physical transition. Unmapped numbers are left to macOS. Pause or quit to release both interfaces. A failure to attach both queues leaves remapping off.
-- `hid.blood` handles IOKit discovery and feature reports. `device.blood` validates Trinity replies. The protocol references are the [OpenRazer mouse driver](https://github.com/openrazer/openrazer/blob/master/driver/razermouse_driver.c) and [report definitions](https://github.com/openrazer/openrazer/blob/master/driver/razerchromacommon.c).
+[Application source](src/) lives in one Blood package. Run commands at the repository root, where `package.blood` defines the entry point and native frameworks. See [AGENTS.md](AGENTS.md) for the development and test workflow.
+
+- `src/mac.blood`, `src/ui.blood`, `src/settings.blood` and `src/main.blood` call AppKit through the Objective-C runtime directly from Blood. `src/app.blood` manages the native event loop and saved configuration.
+- `src/input.blood` uses a Blood @c_fn callback and a typed @c_symbol function pointer. It runs on the main run loop and passes a retained Foundation context to Core Graphics. The two-button layout uses an event tap limited to extra mouse buttons. It checks the sender and queues button indices. For numbered plates, a session keyboard tap filters mapped digit, minus and equals events only when a corresponding physical press was observed by a Trinity queue. The tap does not trigger actions. No raw input log or network service is used.
+- `src/keypad.blood` uses shared IOKit queues for the two keyboard interfaces of the same Trinity at the selected USB location. The standard Mac keyboard and the pointer stay open to macOS. Matching presses trigger on the physical transition. Unmapped numbers are left to macOS. Pause or quit to release both interfaces. A failure to attach both queues leaves remapping off.
+- `src/hid.blood` handles IOKit discovery and feature reports. `src/device.blood` validates Trinity replies. The protocol references are the [OpenRazer mouse driver](https://github.com/openrazer/openrazer/blob/master/driver/razermouse_driver.c) and [report definitions](https://github.com/openrazer/openrazer/blob/master/driver/razerchromacommon.c).
 - The [mouse illustration and app icon prompts](assets/README.md) document the built-in image generation workflow.
 
 ## Limits of this build
