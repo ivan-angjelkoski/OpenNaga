@@ -80,10 +80,16 @@ priv fn save(mut a: App) needs { Mac } {
     }
 }
 
-priv fn sync_input(a: App) needs { Mac } {
+priv fn sync_input(mut a: App) needs { Mac,HID,Quartz } {
     if a.session.ctx != 0 {
         put(a.session.ctx,0,a.config.plate)
-        put(a.session.ctx,1,mask(a.config,a.active))
+        let desired = native_keys(a.config,a.active)
+        let pressed = physically_down(a.session.ctx)
+        if !update_native(mut a.session.mapping,desired,pressed) {
+            a.note = "Native modifiers unavailable. Using shortcut events."
+        }
+        let bits = mask(a.config,a.active)
+        put(a.session.ctx,1,bits - (bits & a.session.mapping.installed))
     }
 }
 
@@ -136,6 +142,7 @@ priv fn enable(mut a: App, prompt: bool) needs { Mac, HID, Quartz, Pad } {
         4 => "Could not open both Trinity keypad interfaces. Reconnect the mouse and retry."
         _ => if a.config.plate == 2 { "Remapping enabled." } else { "Keypad connected. Remapping enabled." }
     }
+    sync_input(mut a)
 }
 
 priv fn confirm(title: str, detail: str, action: str) -> bool needs { Mac } {
@@ -257,5 +264,5 @@ priv fn act(mut a: App, id: u64, selection: u64) needs { Mac, HID, Quartz, Pad }
     } else if (id >= 60 && id <= 92 && id%10 < 3) || (id >= 120 && id <= 130) {
         hardware(mut a,id,selection)
     }
-    sync_input(a)
+    sync_input(mut a)
 }

@@ -31,6 +31,10 @@ Choose a button and select an action, then click **Apply**. Use **Record shortcu
 
 If a shortcut already triggers another app, click **Choose keys…** to assign it without typing it. Under **Single modifier**, select the left or right Control, Option, Shift or Command key. For example, **Button 4 → Choose keys… → Right Option → Apply** lets a dictation app use the mouse button for push-to-talk. OpenNaga holds the key for as long as the button is down. A quick click sends a tap. Under **Shortcut**, select any combination of modifiers and then a key on the US layout. These combinations use the modifier family without a left or right distinction.
 
+On numbered plates, OpenNaga maps standalone modifiers directly on the Trinity’s two macOS keypad services. This lets apps that check the state of a held key, including Hex, receive a continuous press. OpenNaga leaves existing device mappings alone and uses synthetic shortcut events if native mapping is unavailable. This fallback may not work for push-to-talk.
+
+Pause remapping or quit from the editor to clear OpenNaga’s native mapping. After a force quit or crash, unplug and reconnect the mouse if a modifier assignment remains active. The mapping is local to macOS and does not change the mouse firmware.
+
 ![Clicking Right Option or building a shortcut in OpenNaga](docs/keyboard.png)
 
 **Default** stages the mouse's original behavior. **Disabled** blocks an identified press. The Macros tab lets you assign up to eight keystrokes with a fixed 100 ms interval. Another button press replaces a running sequence. Changes to a draft are lost when selecting a different button, tab or profile.
@@ -63,6 +67,7 @@ Smoke mode creates a temporary profile, captures the app's own window content un
 [Application source](src/) lives in one Blood package. Run commands at the repository root, where `package.blood` defines the entry point and native frameworks. See [AGENTS.md](AGENTS.md) for the development and test workflow.
 
 - `src/mac.blood`, `src/ui.blood`, `src/settings.blood` and `src/main.blood` call AppKit through the Objective-C runtime directly from Blood. `src/app.blood` manages the native event loop and saved configuration.
+- `src/native_keys.blood` installs and verifies device-specific modifier mappings through IOKit.
 - `src/shortcuts.blood` handles the keyboard picker, modifier recording and key releases.
 - `src/input.blood` uses a Blood @c_fn callback and a typed @c_symbol function pointer. It runs on the main run loop and passes a retained Foundation context to Core Graphics. The two-button layout uses an event tap limited to extra mouse buttons. It checks the sender and queues button indices. For numbered plates, a session keyboard tap filters mapped digit, minus and equals events only when a corresponding physical press was observed by a Trinity queue. The tap does not trigger actions. No raw input log or network service is used.
 - `src/keypad.blood` uses shared IOKit queues for the two keyboard interfaces of the same Trinity at the selected USB location. The standard Mac keyboard and the pointer stay open to macOS. Matching presses trigger on the physical transition. Unmapped numbers are left to macOS. Pause or quit to release both interfaces. A failure to attach both queues leaves remapping off.

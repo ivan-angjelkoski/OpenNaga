@@ -2,6 +2,10 @@ namespace opennaga
 
 priv extern service HID {
     @c_symbol("opennaga_filter") fn handler() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+    fn simple_client(allocator: u64) -> u64 = "IOHIDEventSystemClientCreateSimpleClient"
+    fn service_list(client: u64) -> u64 = "IOHIDEventSystemClientCopyServices"
+    fn service_get(service: u64, key: u64) -> u64 = "IOHIDServiceClientCopyProperty"
+    fn service_set(service: u64, key: u64, value: u64) -> bool = "IOHIDServiceClientSetProperty"
     fn matching(kind: std.ffi.CStr) -> u64 = "IOServiceMatching"
     fn services(port: u32, matching: u64, @ptr mut it: [u32]) -> i32 = "IOServiceGetMatchingServices"
     fn next(it: u32) -> u32 = "IOIteratorNext"
