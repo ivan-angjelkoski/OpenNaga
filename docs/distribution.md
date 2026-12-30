@@ -7,7 +7,9 @@
 - **GitHub Actions** — Open [Build OpenNaga DMG](https://github.com/ivan-angjelkoski/OpenNaga/actions/workflows/dmg.yml), choose **Run workflow** on `main`, then download the **OpenNaga-arm64-preview** artifact from the completed run. Extract the artifact to find the DMG and SHA-256 file. Artifacts expire after seven days.
 - **On a Mac** — Install the [build dependencies](../README.md#build-from-source) and run `./package-dmg.sh`. It builds in a temporary folder and leaves any running development copy alone. Verify the output with `(cd dist && shasum -a 256 -c *-preview.dmg.sha256)`.
 
-Both routes build an Apple silicon DMG containing OpenNaga.app and a shortcut to Applications. The packager mounts the image read-only and verifies the link, a copied app's signature and its executable. A preview is for packaging tests. Gatekeeper may block downloaded previews. Use the signed release process below for distribution.
+Both routes build an Apple silicon DMG containing OpenNaga.app and a shortcut to Applications. The packager mounts the image read-only and verifies the link, a copied app's signature and its executable. It runs the copied executable in isolated smoke mode before creating the checksum. This requires a graphical macOS session. A preview is for packaging tests. Gatekeeper may block downloaded previews. Use the signed release process below for distribution.
+
+[Check OpenNaga](../.github/workflows/ci.yml) runs the native tests, check, lint and preview DMG verification on branch pushes and pull requests. It uses read-only repository access and no release environment or signing secrets. See the [hardware checklist](pre-pr-testing.md) for manual coverage.
 
 ## Set up signing once
 
@@ -60,7 +62,7 @@ Review the tagged commit, increment the version and build number, then push a ta
 
 ## 1. Prepare a release build
 
-- Target macOS 15+ on arm64 initially. Test the oldest supported macOS and the current version. Replace or safely guard the undocumented sender identification calls in `src/input.blood` before distribution. If identification fails, leave unrecognized input alone. Verify all three plates on hardware and label unverified device controls in the release notes.
+- Target macOS 15+ on arm64 initially. Test the oldest supported macOS and the current version. Verify that the packaged binary has no imports of `CGEventCopyIOHIDEvent` or `IOHIDEventGetSenderID`. Check that unrecognized input passes through unchanged. Verify all three plates on hardware and label unverified device controls in the release notes.
 - Keep the local development bundle ID `local.ivan.Naga` for existing builds. Release builds use `io.github.ivan-angjelkoski.OpenNaga`. Keep that ID and the signing team consistent. Keep reading `~/Library/Application Support/Naga/profiles.json`. Back up profiles before any schema change. Document a one-time transition from local builds, including quitting the old copy and checking login registration and privacy permissions. A different signing identity may require fresh grants.
 - Use `./package-dmg.sh --release` from a clean checkout. Match `package.blood` and `CFBundleShortVersionString` to the release tag (for example, `v0.2.0`). Increase the numeric `CFBundleVersion` on every published build. Keep development builds off the production feed.
 - Obtain a **Developer ID Application** identity and configure a local notarytool Keychain profile. Keep the development script for local testing. Never expose signing credentials to pull requests or put private keys in Git. Follow [Apple’s notarization guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).

@@ -12,9 +12,9 @@ Open `OpenNaga.app`. The first launch uses the dark appearance and the two-butto
 
 ## Startup and remapping
 
-Use **Start at login** in the sidebar to register the signed app with macOS Login Items. Its state comes from [SMAppService](https://developer.apple.com/documentation/servicemanagement/smappservice/mainapp). If macOS requires approval, use **Review**. Keep the application bundle at its registered location.
+Use **Start at login** in the sidebar to register the signed app with macOS Login Items. Its state comes from [SMAppService](https://developer.apple.com/documentation/servicemanagement/smappservice/mainapp). If macOS requires approval, use **Review**. Keep the application bundle at its registered location. A recognized login launch stays in the menu bar unless input permissions need attention.
 
-**Enable remapping** saves the enabled state after the mouse connects successfully. **Pause remapping** saves the paused state. Quitting or disconnecting does not erase this preference. With remapping enabled, OpenNaga tries to restore the selected layout when it launches or when the mouse reconnects. It does not prompt for missing permissions in the background.
+**Enable remapping** saves the enabled state after the mouse connects successfully. **Pause remapping** saves the paused state. Quitting or disconnecting does not erase this preference. With remapping enabled, OpenNaga tries to restore the selected layout when it launches or when the mouse reconnects. Temporary connection failures retry automatically with increasing delays up to 16 seconds. Missing permissions require user action. During Secure Keyboard Entry, OpenNaga suspends synthetic shortcut playback. macOS may still receive original input or native modifiers.
 
 ## Set up Spaces
 
@@ -33,7 +33,9 @@ If a shortcut already triggers another app, click **Choose keys…** to assign i
 
 On numbered plates, OpenNaga maps standalone modifiers directly on the Trinity’s two macOS keypad services. This lets apps that check the state of a held key, including Hex, receive a continuous press. OpenNaga leaves existing device mappings alone and uses synthetic shortcut events if native mapping is unavailable. This fallback may not work for push-to-talk.
 
-Pause remapping or quit from the editor to clear OpenNaga’s native mapping. After a force quit or crash, unplug and reconnect the mouse if a modifier assignment remains active. The mapping is local to macOS and does not change the mouse firmware.
+Pause or quit to remove OpenNaga’s native mapping. Release held buttons first when possible. After a crash, relaunch OpenNaga. It checks the boot session, USB location, both device service IDs and the exact mapping before removing unchanged entries. Unplug and reconnect if a modifier remains active. The mapping is local to macOS and does not change the mouse firmware.
+
+Named letter and bracket actions use the active keyboard layout. If a command has no matching key, such as Back or Forward on some layouts, OpenNaga skips it and suggests recording a shortcut. Recorded shortcuts and macros keep physical key positions. Their labels use US positions.
 
 ![Clicking Right Option or building a shortcut in OpenNaga](docs/keyboard.png)
 
@@ -64,13 +66,13 @@ Smoke mode creates a temporary profile, captures the app's own window content un
 
 ## Native implementation
 
-[Application source](src/) lives in one Blood package. Run commands at the repository root, where `package.blood` defines the entry point and native frameworks. See [AGENTS.md](AGENTS.md) for the development and test workflow.
+[Application source](src/) lives in one Blood package. Run commands at the repository root, where `package.blood` defines the entry point and native frameworks. See [AGENTS.md](AGENTS.md) for the development workflow and the [pre-PR checklist](docs/pre-pr-testing.md) for hands-on tests.
 
 - `src/mac.blood`, `src/ui.blood`, `src/settings.blood` and `src/main.blood` call AppKit through the Objective-C runtime directly from Blood. `src/app.blood` manages the native event loop and saved configuration.
-- `src/native_keys.blood` installs and verifies device-specific modifier mappings through IOKit.
-- `src/shortcuts.blood` handles the keyboard picker, modifier recording and key releases.
-- `src/input.blood` uses a Blood @c_fn callback and a typed @c_symbol function pointer. It runs on the main run loop and passes a retained Foundation context to Core Graphics. The two-button layout uses an event tap limited to extra mouse buttons. It checks the sender and queues button indices. For numbered plates, a session keyboard tap filters mapped digit, minus and equals events only when a corresponding physical press was observed by a Trinity queue. The tap does not trigger actions. No raw input log or network service is used.
-- `src/keypad.blood` uses shared IOKit queues for the two keyboard interfaces of the same Trinity at the selected USB location. The standard Mac keyboard and the pointer stay open to macOS. Matching presses trigger on the physical transition. Unmapped numbers are left to macOS. Pause or quit to release both interfaces. A failure to attach both queues leaves remapping off.
+- `src/native_keys.blood` and `src/ownership.blood` manage verified device-specific modifiers. `src/lifecycle.blood` handles quit notifications, SIGTERM and a shared per-user lock across local and release builds.
+- `src/shortcuts.blood` and `src/layout.blood` handle the picker, modifier ownership and layout-aware presets.
+- `src/input.blood` and `src/keypad.blood` use shared IOKit queues for the Trinity pointer or both keypad interfaces. A session tap matches button codes and timestamps on both press and release. It observes modifier transitions to preserve physical holds. Simultaneous identical input within the timing tolerance can be ambiguous. No raw input log or network service is used.
+- `src/engine.blood` services HID queues, releases and macros in the default, menu tracking and modal run-loop modes. It drops stale actions after a stall and checks live element values for missing releases.
 - `src/hid.blood` handles IOKit discovery and feature reports. `src/device.blood` validates Trinity replies. The protocol references are the [OpenRazer mouse driver](https://github.com/openrazer/openrazer/blob/master/driver/razermouse_driver.c) and [report definitions](https://github.com/openrazer/openrazer/blob/master/driver/razerchromacommon.c).
 - The [mouse illustration and app icon prompts](assets/README.md) document the built-in image generation workflow.
 
