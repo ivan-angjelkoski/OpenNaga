@@ -35,6 +35,9 @@ priv fn native_mask(keys: Vec<u64>) -> u64 {
 }
 
 priv struct NativeKeys {
+    ledger: str = ""
+    retry: u64 = 0
+    attempts: u64 = 0
     location: u64 = 0
     client: u64 = 0
     services: u64 = 0
@@ -42,6 +45,7 @@ priv struct NativeKeys {
     requested: Vec<u64> = []
     installed: u64 = 0
     deferred: bool = false
+    cleanup_failed: bool = false
 }
 
 priv fn service_number(service: u64, name: str) -> u64 needs { Mac,HID } {
@@ -88,21 +92,19 @@ priv fn make_map(keys: Vec<u64>) -> u64 needs { Mac } {
 }
 
 priv fn clear_native(mut map: NativeKeys) needs { Mac,HID } {
+    let failed = map.cleanup_failed
     if map.installed != 0 {
-        let expected = make_map(map.requested)
-        for service in map.targets {
-            if map_matches(service,expected) {
-                let _ = HID.service_set(service,ns("UserKeyMapping"),make(c"NSArray"))
-            }
-        }
+        failed = !remove_owned(map.targets,map.requested)
+        if !failed { let _ = write_text(map.ledger,"") }
     }
     if map.services != 0 { HID.release(map.services) }
     if map.client != 0 { HID.release(map.client) }
     let location = map.location
-    map = NativeKeys { location }
+    map = NativeKeys { location,cleanup_failed: failed,ledger: map.ledger.clone() }
 }
 
 priv fn install_native(mut map: NativeKeys) -> bool needs { Mac,HID,Quartz } {
+    if map.ledger.is_empty() { return false }
     map.client = HID.simple_client(0)
     if map.client == 0 { return false }
     map.services = HID.service_list(map.client)
@@ -115,6 +117,8 @@ priv fn install_native(mut map: NativeKeys) -> bool needs { Mac,HID,Quartz } {
     for service in map.targets {
         if !map_matches(service,0) { return false }
     }
+    let owner = Ownership { boot: boot_session(),location: map.location,ids: registry_ids(map.targets),keys: map.requested.clone() }
+    if !valid_owner(owner) || !write_text(map.ledger,std.json.encode(owner)) { return false }
     let entries = make_map(map.requested)
     map.installed = native_mask(map.requested)
     for service in map.targets {
@@ -125,7 +129,8 @@ priv fn install_native(mut map: NativeKeys) -> bool needs { Mac,HID,Quartz } {
 }
 
 priv fn update_native(mut map: NativeKeys, keys: Vec<u64>, pressed: u64) -> bool needs { Mac,HID,Quartz } {
-    if map.requested == keys {
+    let same = map.requested == keys
+    if same && (map.retry == 0 || std.perf.now_ns() < map.retry) {
         map.deferred = false
         return true
     }
@@ -133,12 +138,16 @@ priv fn update_native(mut map: NativeKeys, keys: Vec<u64>, pressed: u64) -> bool
         map.deferred = true
         return true
     }
+    let attempt = if same { map.attempts } else { 0 }
     clear_native(mut map)
+    if map.cleanup_failed { return false }
     map.requested = keys.clone()
     if native_mask(keys) == 0 || install_native(mut map) { return true }
     // Roll back a partial install before falling back to Quartz.
     clear_native(mut map)
     map.requested = keys.clone()
+    map.retry = std.perf.now_ns()+retry_delay(attempt)
+    map.attempts = attempt+1
     false
 }
 

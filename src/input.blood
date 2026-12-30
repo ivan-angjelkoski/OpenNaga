@@ -202,8 +202,8 @@ priv fn stop(mut session: Session) needs { Mac, HID, Quartz, Pad } {
         HID.release(session.timer)
     }
     if session.ctx != 0 {
-        put(session.ctx,21,1)
-        reset_work(session.ctx)
+        finish_input(session.ctx)
+        attach_session(0)
     }
     clear_native(mut session.mapping)
     if session.source != 0 {

@@ -7,6 +7,7 @@ priv fn tick(mut a: App, check_device: bool) needs { Mac, HID, Quartz, Pad } {
         a.dirty = true
     }
     if check_device {
+        if a.recovering { a.recovering = !recover_native(a.ledger) }
         let status = login_status()
         if status != a.login {
             a.login = status
@@ -39,7 +40,9 @@ priv fn tick(mut a: App, check_device: bool) needs { Mac, HID, Quartz, Pad } {
         sync_input(mut a)
     }
     run_buttons(mut a)
-    if a.session.mapping.deferred { sync_input(mut a) }
+    if a.session.mapping.deferred || (a.session.mapping.retry != 0 && std.perf.now_ns() >= a.session.mapping.retry) {
+        sync_input(mut a)
+    }
 }
 
 priv fn drain(mut a: App) -> bool needs { Mac, HID, Quartz, Pad } {
@@ -109,10 +112,13 @@ priv fn click(mut a: App, id: u64) needs { Mac, HID, Quartz, Pad } {
     assert drain(mut a)
 }
 
-priv fn launch(config: Config, path: str, smoke: bool, note: str) needs { Mac, HID, Quartz, Pad, std.sys.Stdio } {
+priv fn launch(config: Config, path: str, ledger: str, smoke: bool, note: str) needs { Mac, HID, Quartz, Pad, std.sys.Stdio } {
     let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
     let app = get(Mac.cls(c"NSApplication"),c"sharedApplication")
     let _ = send(app,c"setActivationPolicy:",1)
+    let delegate = install_lifecycle(app,ledger)
+    let fd = if smoke { -1 } else { termination_queue() }
+    let watcher = watch_signals(fd)
     let _ = get(app,c"finishLaunching")
     let window = Mac.window(get(Mac.cls(c"NSWindow"),c"alloc"),Mac.sel(c"initWithContentRect:styleMask:backing:defer:"),bounds(0.0,0.0,1080.0,650.0),32775,2,false)
     let _ = send(window,c"setTitle:",ns("OpenNaga"))
@@ -130,12 +136,13 @@ priv fn launch(config: Config, path: str, smoke: bool, note: str) needs { Mac, H
     wire(anchor,queue,1)
     let resource = Mac.two(get(Mac.cls(c"NSBundle"),c"mainBundle"),Mac.sel(c"pathForResource:ofType:"),ns("trinity"),ns("png"))
     let image = send(get(Mac.cls(c"NSImage"),c"alloc"),c"initWithContentsOfFile:",resource)
-    let a = App { window,queue,image,device: device_id(),path: path.clone(),config: config.clone(),note: note.clone(),current: [.None,.None,.None],original: [.None,.None,.None],choice: [0,0,0] }
+    let a = App { ledger: ledger.clone(),window,queue,image,device: device_id(),path: path.clone(),config: config.clone(),note: note.clone(),current: [.None,.None,.None],original: [.None,.None,.None],choice: [0,0,0] }
     a.login = login_status()
     select_button(mut a,0)
+    if !smoke { a.recovering = !recover_native(ledger) }
     if !smoke && a.config.remapping { enable(mut a,false) }
     assert drain(mut a)
-    show(window)
+    if smoke || value_at(lifecycle(),2) == 0 || a.session.error == 2 || a.session.error == 3 { show(window) }
     if smoke {
         assert image != 0 && login_service() != 0
         std.sys.Stdio.eprintln("Login service status ${a.login}")
@@ -185,7 +192,7 @@ priv fn launch(config: Config, path: str, smoke: bool, note: str) needs { Mac, H
         std.sys.Stdio.eprintln("OpenNaga smoke passed · USB ${a.device}")
     } else {
         let next: u64 = 0
-        while true {
+        while !terminating(fd) {
             let frame = get(Mac.cls(c"NSAutoreleasePool"),c"new")
             defer { let _ = get(frame,c"drain") }
             let now = std.perf.now_ns()
@@ -195,6 +202,10 @@ priv fn launch(config: Config, path: str, smoke: bool, note: str) needs { Mac, H
         }
     }
     stop(mut a.session)
+    if watcher != 0 { Quartz.invalidate_timer(watcher); HID.release(watcher) }
+    if fd >= 0 { let _ = Mac.close_fd(fd) }
+    let _ = send(app,c"setDelegate:",0)
+    let _ = get(delegate,c"release")
     let _ = get(image,c"release")
     let _ = get(window,c"release")
     let _ = get(pool,c"drain")
@@ -206,6 +217,9 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.I
         return
     }
     let smoke = std.os.args().contains("--smoke")
+    let lock: u64 = 0
+    defer { provide { Mac } { if lock != 0 { let _ = Mac.close_lock(lock) } } }
+    let ledger = ""
     let path = ""
     let config = defaults()
     let note = ""
@@ -213,6 +227,16 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.I
         // Keep the original settings location for upgrades from Naga.
         let dir = std.path.join(std.sys.Env.var("HOME") ?? "", "Library/Application Support/Naga")
         std.sys.Fs.make_dir_all(dir)?
+        provide { Mac } {
+            let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+            lock = acquire_lock(std.path.join(dir,"remapper.lock"))
+            let _ = get(pool,c"drain")
+        }
+        if lock == 0 {
+            std.sys.Stdio.eprintln("OpenNaga is already running or the settings directory is locked. Quit the other copy first.")
+            return
+        }
+        ledger = std.path.join(dir,"native-owner.json")
         path = std.path.join(dir,"profiles.json")
         if std.sys.Fs.exists(path)? {
             let json = std.sys.Fs.read_text(path) ?? ""
@@ -229,13 +253,20 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.I
             let tmp = std.r#test.TempDir.with_prefix("opennaga-smoke")?
             defer { let _ = std.r#test.TempDir.close(move tmp) ?? () }
             let test_path = std.path.join(tmp.path(),"profiles.json")
-            launch(config,test_path,true,note)
+            let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+            let file = std.path.join(tmp.path(),"test.lock")
+            let first = acquire_lock(file)
+            assert first != 0 && acquire_lock(file) == 0
+            assert Mac.close_lock(first) == 0
+            check_receipt(std.path.join(tmp.path(),"owner.json"))
+            let _ = get(pool,c"drain")
+            launch(config,test_path,"",true,note)
             let data = std.sys.Fs.read_text(test_path) ?? ""
             let restored: Config = std.json.decode(data) ?? defaults()
             assert valid(restored) && restored.light && restored.plate == 7
             assert restored.profiles[0].bindings[3].action == 2
             assert held_key(restored.profiles[0].bindings[12]) == 61
             std.sys.Stdio.eprintln("Saved and reloaded temporary profile")
-        } else { launch(config,path,false,note) }
+        } else { launch(config,path,ledger,false,note) }
     }
 }

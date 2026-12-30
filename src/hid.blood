@@ -3,6 +3,8 @@ namespace opennaga
 priv extern service HID {
     @c_symbol("opennaga_pulse") fn timer_callback() -> std.ffi.CFn<fn(u64,u64)>
     @c_symbol("opennaga_filter") fn handler() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+    fn sysctl(name: std.ffi.CStr, @ptr mut data: [u8], @ptr mut size: [u64], value: u64, count: u64) -> i32 = "sysctlbyname"
+    fn registry_id(service: u64) -> u64 = "IOHIDServiceClientGetRegistryID"
     fn simple_client(allocator: u64) -> u64 = "IOHIDEventSystemClientCreateSimpleClient"
     fn service_list(client: u64) -> u64 = "IOHIDEventSystemClientCopyServices"
     fn service_get(service: u64, key: u64) -> u64 = "IOHIDServiceClientCopyProperty"

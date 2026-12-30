@@ -5,6 +5,8 @@ priv struct App {
     queue: u64
     image: u64
     device: u64
+    ledger: str = ""
+    recovering: bool = false
     path: str
     config: Config
     session: Session = Session {}
@@ -72,19 +74,25 @@ priv fn save(mut a: App) needs { Mac } {
         a.note = "Temporary changes only. Check the profiles file."
         return
     }
-    let json = std.json.encode(a.config)
-    let data = send(ns(json),c"dataUsingEncoding:",4)
-    if Mac.two(data,Mac.sel(c"writeToFile:atomically:"),ns(a.path),1) & 1 == 0 {
+    if !write_text(a.path,std.json.encode(a.config)) {
         a.note = "Could not save. Changes are in memory only."
     }
 }
 
-priv fn sync_input(mut a: App) needs { Mac,HID,Quartz } {
+priv fn sync_input(mut a: App) needs { Mac,HID,Quartz,Pad } {
     if a.session.ctx != 0 {
+        pulse(a.session.ctx)
         put(a.session.ctx,0,a.config.plate)
         let desired = native_keys(a.config,a.active)
         let pressed = physically_down(a.session.ctx)
         if !update_native(mut a.session.mapping,desired,pressed) {
+            if a.session.mapping.cleanup_failed {
+                pause(mut a)
+                a.session.error = 4
+                schedule_retry(mut a)
+                a.note = "Could not clear a native modifier. Reconnect the Trinity."
+                return
+            }
             a.note = "Native modifiers unavailable. Using shortcut events."
         }
         configure_buttons(a.session.ctx,a.config,a.active,a.session.mapping.installed)
@@ -126,7 +134,8 @@ priv fn show(window: u64) needs { Mac } {
 priv fn pause(mut a: App) needs { Mac, HID, Quartz, Pad } {
     a.next_retry = 0
     stop(mut a.session)
-    a.note = "Remapping paused."
+    if read_owner(a.ledger).is_some() { a.recovering = true }
+    a.note = if a.recovering { "Waiting to clear the previous Trinity mapping." } else { "Remapping paused." }
 }
 
 priv fn retry_delay(attempt: u64) -> u64 {
@@ -146,7 +155,15 @@ priv fn schedule_retry(mut a: App) {
 
 priv fn enable(mut a: App, prompt: bool) needs { Mac, HID, Quartz, Pad } {
     if a.session.ctx != 0 { return }
+    if a.recovering {
+        a.session.error = 4
+        schedule_retry(mut a)
+        a.note = "Waiting for the previous Trinity mapping to clear."
+        return
+    }
     a.session = start(a.config.plate,mask(a.config,a.active),prompt)
+    a.session.mapping.ledger = a.ledger.clone()
+    attach_session(a.session.ctx)
     a.note = match a.session.error {
         1 => if a.config.remapping { "Remapping will resume when the Trinity connects." } else { "Connect one Naga Trinity." }
         2 => "Allow Input Monitoring for OpenNaga, then quit and reopen the app."
