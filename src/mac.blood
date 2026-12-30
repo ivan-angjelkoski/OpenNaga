@@ -11,6 +11,24 @@ priv struct Rect {
 }
 
 priv extern service Mac {
+    fn open_lock(path: u64, mode: std.ffi.CStr) -> u64 = "fopen"
+    fn descriptor(file: u64) -> i32 = "fileno"
+    fn close_lock(file: u64) -> i32 = "fclose"
+    fn lock(fd: i32, flags: i32) -> i32 = "flock"
+    fn kqueue() -> i32 = "kqueue"
+    fn close_fd(fd: i32) -> i32 = "close"
+    fn signal(sig: i32, action: u64) -> u64 = "signal"
+    fn events(fd: i32, @ptr changes: [u64], change_count: i32, @ptr mut event: [u64], count: i32, flags: u32, @ptr timeout: [u64]) -> i32 = "kevent64"
+    fn create_class(parent: u64, name: std.ffi.CStr, bytes: u64) -> u64 = "objc_allocateClassPair"
+    fn register_class(cls: u64) = "objc_registerClassPair"
+    fn method(cls: u64, sel: u64, callback: std.ffi.CFn<fn(u64,u64,u64)>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn bool_method(cls: u64, sel: u64, callback: std.ffi.CFn<fn(u64,u64,u64) -> bool>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("opennaga_untitled") fn untitled_callback() -> std.ffi.CFn<fn(u64,u64,u64) -> bool>
+    fn associate(obj: u64, key: u64, value: u64, policy: u64) = "objc_setAssociatedObject"
+    fn associated(obj: u64, key: u64) -> u64 = "objc_getAssociatedObject"
+    @c_symbol("opennaga_will_quit") fn quit_callback() -> std.ffi.CFn<fn(u64,u64,u64)>
+    @c_symbol("opennaga_watch_termination") fn watch_callback() -> std.ffi.CFn<fn(u64,u64)>
+    @c_symbol("opennaga_launch") fn launch_callback() -> std.ffi.CFn<fn(u64,u64,u64)>
     fn with_error(obj: u64, sel: u64, @ptr mut err: [u64]) -> bool = "objc_msgSend"
     fn window(obj: u64, sel: u64, move r: Rect, mask: u64, backing: u64, defer_show: bool) -> u64 = "objc_msgSend"
     fn number(obj: u64, sel: u64) -> f64 = "objc_msgSend"

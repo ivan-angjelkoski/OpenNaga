@@ -1,0 +1,250 @@
+namespace opennaga
+
+// Side-specific key codes from HIToolbox Events.h. Quartz flags combine
+// a family mask and the device-side bit from IOKit IOLLEvent.h.
+priv fn modifier_flags(key: u64) -> u64 {
+    match key {
+        59 => 0x40001
+        62 => 0x42000
+        58 => 0x80020
+        61 => 0x80040
+        56 => 0x20002
+        60 => 0x20004
+        55 => 0x100008
+        54 => 0x100010
+        _ => 0
+    }
+}
+
+priv fn modifier_codes() -> Vec<u64> { [59,58,56,55,62,61,60,54] }
+
+priv fn held_key(binding: Binding) -> u64 {
+    if binding.action == 19 && binding.steps.len() == 1 {
+        let key = binding.steps[0]
+        if key.mods == 0 && modifier_flags(key.key) != 0 { return key.key }
+    }
+    0
+}
+
+priv fn choose_chord(mut a: App, chord: Chord) {
+    a.record = false
+    a.record_key = 0
+    a.picking = false
+    if a.draft.action != 20 { a.draft = preset(19) }
+    if a.draft.steps.len() >= 8 { a.note = "Eight steps maximum." }
+    else {
+        a.draft.steps.push(chord)
+        a.note = "Apply to save your shortcut."
+    }
+    a.dirty = true
+}
+
+// A modifier alone becomes a shortcut only on release. If a letter arrives
+// first, the normal keyDown path completes the chord and stops recording.
+priv fn record_flags(mut a: App, key: u64, flags: u64) {
+    let bits = modifier_flags(key)
+    if bits == 0 { return }
+    let mods = flags & 0x1e0000
+    if mods == 0 && a.record_key == key {
+        choose_chord(mut a,Chord {key,mods: 0})
+    } else if mods == (bits & 0x1e0000) && a.record_key == 0 {
+        a.record_key = key
+    } else {
+        // Ignore a sequence of several modifiers with no primary key.
+        a.record_key = if mods == 0 { 0 } else { 128 }
+    }
+}
+
+priv fn keyboard_row(v: Canvas, y: f64, keys: Vec<u64>) needs { Mac } {
+    let step = 518.0 / keys.len().to_f64()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let x = 233.0+i.to_f64()*step
+        let r = bounds(x,y,step-4.0,29.0)
+        let _ = box(v,r,v.tile,6.0)
+        centered(v,x,y+6.0,step-4.0,if key == 36 { "↩" } else { key_name(key) },11.5,v.ink)
+        hit(v,200+key,r,key_name(key))
+    }
+}
+
+priv fn keyboard_picker(v: Canvas, a: App) needs { Mac } {
+    txt(v,233.0,121.0,405.0,"Single modifier",17.0,v.ink,true)
+    txt(v,233.0,147.0,514.0,"Tap or hold the mouse button to match the key.",12.5,v.muted,false)
+    pill(v,46,664.0,121.0,83.0,"Cancel",false)
+    let codes = modifier_codes()
+    for i in 0..codes.len() {
+        let key = codes[i]
+        pill(v,200+key,233.0+(i%4).to_f64()*130.0,178.0+(i/4).to_f64()*40.0,124.0,key_name(key),held_key(a.draft) == key)
+    }
+    line(v,233.0,271.0,514.0,1.0,v.line)
+    txt(v,233.0,288.0,140.0,"Shortcut",17.0,v.ink,true)
+    txt(v,326.0,292.0,420.0,"Select modifiers, then a key.    ·    US layout",12.0,v.muted,false)
+    let mods = ["⌃ Control","⌥ Option","⇧ Shift","⌘ Command"]
+    let bits: Vec<u64> = [2,4,1,8]
+    for i in 0..4 {
+        pill(v,190+i,233.0+i.to_f64()*130.0,322.0,124.0,mods[i],a.pick_mods & bits[i] != 0)
+    }
+    keyboard_row(v,367.0,[53,122,120,99,118,96,97,98,100,101,109,103,111])
+    keyboard_row(v,400.0,[50,18,19,20,21,23,22,26,28,25,29,27,24])
+    keyboard_row(v,433.0,[12,13,14,15,17,16,32,34,31,35,33,30,42])
+    keyboard_row(v,466.0,[0,1,2,3,5,4,38,40,37,41,39,36])
+    keyboard_row(v,499.0,[6,7,8,9,11,45,46,43,47,44,126])
+    keyboard_row(v,532.0,[48,49,51,123,125,124])
+}
+
+// Preserve unrelated physical flags and the other side of the same modifier.
+priv fn transition_flags(key: u64, down: bool, current: u64) -> u64 {
+    let bits = modifier_flags(key)
+    if down { return current | bits }
+    let side = bits & 0xffff
+    let family = bits - side
+    let flags = current - (current & side)
+    for other in modifier_codes() {
+        let mask_bits = modifier_flags(other)
+        if (mask_bits & 0x1e0000) == family && flags & (mask_bits & 0xffff) != 0 { return flags }
+    }
+    flags - (flags & family)
+}
+
+priv fn modifier_event(key: u64, down: bool, current: u64) -> u64 needs { Quartz } {
+    let e = key_event(key,down,transition_flags(key,down,current))
+    if e != 0 { Quartz.set_type(e,12) }
+    e
+}
+
+// Track only non-OpenNaga flagsChanged events, one side at a time.
+// A shared modifier stays down until the last mouse or keyboard owner lets go.
+priv fn side_flag(key: u64) -> u64 { modifier_flags(key) & 0xffff }
+
+priv fn observe_modifier(ctx: u64, key: u64, flags: u64) -> bool needs { Mac } {
+    let side = side_flag(key)
+    if side == 0 { return false }
+    let old = value_at(ctx,29)
+    put(ctx,29,(old - (old & side)) | (flags & side))
+    value_at(ctx,30) & side != 0
+}
+
+priv fn claim_modifier(ctx: u64, key: u64, down: bool) -> bool needs { Mac } {
+    let side = side_flag(key)
+    let held = value_at(ctx,30)
+    put(ctx,30,if down { held | side } else { held-(held & side) })
+    value_at(ctx,29) & side == 0
+}
+
+// Remember the key at press time. A profile or binding may change before up.
+priv fn change_held(ctx: u64, mut keys: Vec<u64>, i: u64, key: u64) -> bool needs { Mac,Quartz,HID } {
+    let down = key != 0
+    let code = if down { key } else { keys[i] }
+    if code == 0 || (down && keys[i] != 0) { return true }
+    if !down { keys[i] = 0 }
+    if keys.contains(code) {
+        if down { keys[i] = code }
+        return true
+    }
+    if !claim_modifier(ctx,code,down) {
+        if down { keys[i] = code }
+        return true
+    }
+    let flags = Quartz.source_flags(1)
+    for held in keys { flags = flags | modifier_flags(held) }
+    let e = modifier_event(code,down,flags)
+    if e == 0 {
+        let _ = claim_modifier(ctx,code,!down)
+        if !down { keys[i] = code }
+        return false
+    }
+    defer HID.release(e)
+    if down { keys[i] = code }
+    Quartz.post(0,e)
+    true
+}
+
+priv fn release_modifiers(ctx: u64, mut keys: Vec<u64>, pressed: u64) needs { Mac,Quartz,HID } {
+    for i in 0..keys.len() {
+        if keys[i] != 0 && pressed & (1 << i) == 0 {
+            let _ = change_held(ctx,mut keys,i,0)
+        }
+    }
+}
+
+priv fn physically_down(ctx: u64) -> u64 needs { Mac } {
+    let held = value_at(ctx,9)
+    (held | (held / 4096)) & 4095
+}
+
+test "right option keeps its side when saved and reloaded" {
+    let c = defaults()
+    c.plate = 12
+    c.profiles[0].bindings[12] = Binding { action: 19,steps: [Chord { key: 61,mods: 0 }] }
+    let copy: Config = std.json.decode(std.json.encode(c)) ?? defaults()
+    assert valid(copy) && copy.plate == 12
+    let binding = copy.profiles[0].bindings[12]
+    assert held_key(binding) == 61 && caption(binding) == "Right Option"
+    assert held_key(preset(1)) == 0
+    assert held_key(Binding { action: 20,steps: binding.steps.clone() }) == 0
+}
+
+test "modifier transitions keep the other side and unrelated flags" {
+    assert transition_flags(61,true,0) == 0x80040
+    assert transition_flags(61,false,0x80040) == 0
+    assert transition_flags(61,false,0xc0061) == 0xc0021
+    for key in modifier_codes() {
+        let flags = transition_flags(key,true,0x10000)
+        assert flags == (0x10000 | modifier_flags(key))
+        assert transition_flags(key,false,flags) == 0x10000
+    }
+}
+
+test "right option emits native flagsChanged on both edges without posting" {
+    provide { Quartz,HID } {
+        let down = modifier_event(61,true,0)
+        let up = modifier_event(61,false,0x80040)
+        assert down != 0 && up != 0
+        defer HID.release(down)
+        defer HID.release(up)
+        assert Quartz.event_type(down) == 12 && Quartz.event_type(up) == 12
+        assert Quartz.field(down,9) == 61 && Quartz.field(up,9) == 61
+        assert Quartz.read_flags(down) == 0x80040 && Quartz.read_flags(up) == 0
+        assert Quartz.field(down,42) == 1312900929
+    }
+}
+
+test "held state merges duplicate keypad interfaces and tracks the pair" {
+    provide { Mac,Pad } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let ctx = input_context(12,8)
+        defer { let _ = get(ctx,c"release") }
+        assert pad_transition(ctx,0,3,true)
+        assert !pad_transition(ctx,1,3,true)
+        assert physically_down(ctx) == 8
+        assert !pad_transition(ctx,0,3,false) && physically_down(ctx) == 8
+        assert pad_transition(ctx,1,3,false) && physically_down(ctx) == 0
+        put(ctx,0,2)
+        assert pad_transition(ctx,0,1,true)
+        assert physically_down(ctx) == 2
+    }
+}
+
+test "keyboard and thumb share the same modifier in both orders" {
+    provide { Mac,Pad } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let ctx = input_context(2,3)
+        defer { let _ = get(ctx,c"release") }
+        for code in modifier_codes() {
+            let flags = modifier_flags(code)
+            // Thumb first, physical last. Do not post a synthetic release.
+            assert claim_modifier(ctx,code,true)
+            assert observe_modifier(ctx,code,flags)
+            assert !claim_modifier(ctx,code,false)
+            assert !observe_modifier(ctx,code,0)
+            // Physical first, thumb last. Transfer the hold to the thumb.
+            assert !observe_modifier(ctx,code,flags)
+            assert !claim_modifier(ctx,code,true)
+            assert observe_modifier(ctx,code,0)
+            assert claim_modifier(ctx,code,false)
+            assert value_at(ctx,29) == 0 && value_at(ctx,30) == 0
+        }
+    }
+}

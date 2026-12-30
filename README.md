@@ -12,9 +12,9 @@ Open `OpenNaga.app`. The first launch uses the dark appearance and the two-butto
 
 ## Startup and remapping
 
-Use **Start at login** in the sidebar to register the signed app with macOS Login Items. Its state comes from [SMAppService](https://developer.apple.com/documentation/servicemanagement/smappservice/mainapp). If macOS requires approval, use **Review**. Keep the application bundle at its registered location.
+Use **Start at login** in the sidebar to register the signed app with macOS Login Items. Its state comes from [SMAppService](https://developer.apple.com/documentation/servicemanagement/smappservice/mainapp). If macOS requires approval, use **Review**. Keep the application bundle at its registered location. A recognized login launch stays in the menu bar unless input permissions need attention.
 
-**Enable remapping** saves the enabled state after the mouse connects successfully. **Pause remapping** saves the paused state. Quitting or disconnecting does not erase this preference. With remapping enabled, OpenNaga tries to restore the selected layout when it launches or when the mouse reconnects. It does not prompt for missing permissions in the background.
+**Enable remapping** saves the enabled state after the mouse connects successfully. **Pause remapping** saves the paused state. Quitting or disconnecting does not erase this preference. With remapping enabled, OpenNaga tries to restore the selected layout when it launches or when the mouse reconnects. Temporary connection failures retry automatically with increasing delays up to 16 seconds. Missing permissions require user action. During Secure Keyboard Entry, OpenNaga suspends synthetic shortcut playback. macOS may still receive original input or native modifiers.
 
 ## Set up Spaces
 
@@ -27,7 +27,19 @@ Use **Start at login** in the sidebar to register the signed app with macOS Logi
 
 ## Editing
 
-Choose a button, choose an action or record a key combination, then **Apply**. Escape cancels recording. **Default** stages the mouse's original behavior. **Disabled** blocks an identified press. The Macros tab lets you assign up to eight keystrokes with a fixed 100 ms interval. Another button press replaces a running sequence. Changes to a draft are lost when selecting a different button, tab or profile.
+Choose a button and select an action, then click **Apply**. Use **Record shortcut** to type a combination or press and release a single modifier. Escape cancels recording.
+
+If a shortcut already triggers another app, click **Choose keys…** to assign it without typing it. Under **Single modifier**, select the left or right Control, Option, Shift or Command key. For example, **Button 4 → Choose keys… → Right Option → Apply** lets a dictation app use the mouse button for push-to-talk. OpenNaga holds the key for as long as the button is down. A quick click sends a tap. Under **Shortcut**, select any combination of modifiers and then a key on the US layout. These combinations use the modifier family without a left or right distinction.
+
+On numbered plates, OpenNaga maps standalone modifiers directly on the Trinity’s two macOS keypad services. This lets apps that check the state of a held key, including Hex, receive a continuous press. OpenNaga leaves existing device mappings alone and uses synthetic shortcut events if native mapping is unavailable. This fallback may not work for push-to-talk.
+
+Pause or quit to remove OpenNaga’s native mapping. Release held buttons first when possible. After a crash, relaunch OpenNaga. It checks the boot session, USB location, both device service IDs and the exact mapping before removing unchanged entries. Unplug and reconnect if a modifier remains active. The mapping is local to macOS and does not change the mouse firmware.
+
+Named letter and bracket actions use the active keyboard layout. If a command has no matching key, such as Back or Forward on some layouts, OpenNaga skips it and suggests recording a shortcut. Recorded shortcuts and macros keep physical key positions. Their labels use US positions.
+
+![Clicking Right Option or building a shortcut in OpenNaga](docs/keyboard.png)
+
+**Default** stages the mouse's original behavior. **Disabled** blocks an identified press. The Macros tab lets you assign up to eight keystrokes with a fixed 100 ms interval. Another button press replaces a running sequence. Changes to a draft are lost when selecting a different button, tab or profile.
 
 **Add app profile** copies the current All Apps layouts for an application. The profile takes effect when that application is frontmost. Edit Profile chooses what to edit, independent of Active Profile. Each profile has separate mappings for all three plates. Changes are saved locally in `~/Library/Application Support/Naga/profiles.json`. Host mappings require OpenNaga to be running. Pause or quit for the original behavior.
 
@@ -54,17 +66,19 @@ Smoke mode creates a temporary profile, captures the app's own window content un
 
 ## Native implementation
 
-[Application source](src/) lives in one Blood package. Run commands at the repository root, where `package.blood` defines the entry point and native frameworks. See [AGENTS.md](AGENTS.md) for the development and test workflow.
+[Application source](src/) lives in one Blood package. Run commands at the repository root, where `package.blood` defines the entry point and native frameworks. See [AGENTS.md](AGENTS.md) for the development workflow and the [pre-PR checklist](docs/pre-pr-testing.md) for hands-on tests.
 
 - `src/mac.blood`, `src/ui.blood`, `src/settings.blood` and `src/main.blood` call AppKit through the Objective-C runtime directly from Blood. `src/app.blood` manages the native event loop and saved configuration.
-- `src/input.blood` uses a Blood @c_fn callback and a typed @c_symbol function pointer. It runs on the main run loop and passes a retained Foundation context to Core Graphics. The two-button layout uses an event tap limited to extra mouse buttons. It checks the sender and queues button indices. For numbered plates, a session keyboard tap filters mapped digit, minus and equals events only when a corresponding physical press was observed by a Trinity queue. The tap does not trigger actions. No raw input log or network service is used.
-- `src/keypad.blood` uses shared IOKit queues for the two keyboard interfaces of the same Trinity at the selected USB location. The standard Mac keyboard and the pointer stay open to macOS. Matching presses trigger on the physical transition. Unmapped numbers are left to macOS. Pause or quit to release both interfaces. A failure to attach both queues leaves remapping off.
+- `src/native_keys.blood` and `src/ownership.blood` manage verified device-specific modifiers. `src/lifecycle.blood` handles quit notifications, SIGTERM and a shared per-user lock across local and release builds.
+- `src/shortcuts.blood` and `src/layout.blood` handle the picker, modifier ownership and layout-aware presets.
+- `src/input.blood` and `src/keypad.blood` use shared IOKit queues for the Trinity pointer or both keypad interfaces. A session tap matches button codes and timestamps on both press and release. It observes modifier transitions to preserve physical holds. Simultaneous identical input within the timing tolerance can be ambiguous. No raw input log or network service is used.
+- `src/engine.blood` services HID queues, releases and macros in the default, menu tracking and modal run-loop modes. It drops stale actions after a stall and checks live element values for missing releases.
 - `src/hid.blood` handles IOKit discovery and feature reports. `src/device.blood` validates Trinity replies. The protocol references are the [OpenRazer mouse driver](https://github.com/openrazer/openrazer/blob/master/driver/razermouse_driver.c) and [report definitions](https://github.com/openrazer/openrazer/blob/master/driver/razerchromacommon.c).
 - The [mouse illustration and app icon prompts](assets/README.md) document the built-in image generation workflow.
 
 ## Limits of this build
 
-- Device discovery, enabling and pausing remapping, and switching Spaces with buttons 1 and 2 of the 12-button layout were verified on one Apple silicon Mac. Start at login registration, automatic remapping across an app restart, and cyan static lighting were also verified. The other plates and additional assignments still need physical testing. This version expects mouse buttons 4 and 5, the number row through minus and equals, or keypad digits with minus and plus. Nonstandard onboard assignments may not be recognized. Use Pause for the original behavior. The seven-button ring's positions are illustrative. Plate detection, wheel remapping, onboard profile writes and firmware updates are not implemented.
+- Device discovery, enabling and pausing remapping, and switching Spaces with buttons 1 and 2 of the 12-button layout were verified on one Apple silicon Mac. Holding button 4 on the 12-button plate for Right Option worked with Hex push-to-talk. The keyboard’s top-row 4 still typed normally. A separate numeric keypad was not tested. Start at login registration, automatic remapping across an app restart, and cyan static lighting were also verified. The other plates and additional assignments still need physical testing. This version expects mouse buttons 4 and 5, the number row through minus and equals, or keypad digits with minus and plus. Nonstandard onboard assignments may not be recognized. Use Pause for the original behavior. The seven-button ring's positions are illustrative. Plate detection, wheel remapping, onboard profile writes and firmware updates are not implemented.
 - For the two-button layout only, sender identification uses the undocumented system symbols CGEventCopyIOHIDEvent and IOHIDEventGetSenderID available on the development Mac. Compatibility with other system versions is unverified. For missing sender IDs the app checks the corresponding physical HID element before handling a press. Numbered plates match a single physical down transition within 8 ms. Simultaneous identical presses on another device or secure input can affect attribution. Disconnecting releases both interfaces.
 - DPI and polling controls require a valid read first. Restore uses the first successful reading in this session. Independent X/Y DPI settings are rejected. DPI, polling and brightness writes have not been tested on this mouse.
 

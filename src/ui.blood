@@ -168,7 +168,7 @@ priv fn inspector(v: Canvas, a: App) needs { Mac } {
     txt(v,800.0,219.0,240.0,"Action",13.0,v.ink,true)
     popup(v,40,797.0,242.0,257.0,names(),a.draft.action)
     let multi = a.draft.action == 20
-    txt(v,800.0,299.0,245.0,if multi { "Macro  ·  100 ms between steps" } else { "Shortcut" },13.0,v.ink,true)
+    txt(v,800.0,299.0,245.0,if multi { "Macro  ·  100 ms  ·  US positions" } else if a.draft.action == 19 { "Shortcut  ·  US key positions" } else { "Shortcut" },13.0,v.ink,true)
     let b = a.draft
     if multi {
         for i in 0..b.steps.len() {
@@ -186,6 +186,10 @@ priv fn inspector(v: Canvas, a: App) needs { Mac } {
     txt(v,800.0,y,250.0,prompt,13.0,v.accent,true)
     hit(v,41,bounds(797.0,y-4.0,246.0,29.0),prompt)
     if multi && !a.record { pill(v,45,975.0,y-7.0,75.0,"Undo",false) }
+    if !multi {
+        if !a.picking { pill(v,46,800.0,422.0,250.0,"Choose keys…",false) }
+        if held_key(b) != 0 { txt(v,800.0,464.0,250.0,"Held until the button is released",12.0,v.muted,false) }
+    }
     line(v,800.0,494.0,250.0,1.0,v.line)
     pill(v,42,800.0,514.0,117.0,"Default",false)
     pill(v,43,930.0,514.0,120.0,"Apply",true)

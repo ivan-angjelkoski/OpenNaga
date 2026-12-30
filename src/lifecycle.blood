@@ -1,0 +1,128 @@
+namespace opennaga
+
+// Both bundle IDs share the same settings and the same advisory lock. The
+// kernel drops it on any process exit, including a crash.
+priv fn acquire_lock(path: str) -> u64 needs { Mac } {
+    let file = Mac.open_lock(get(ns(path),c"fileSystemRepresentation"),c"a")
+    if file == 0 { return 0 }
+    if Mac.lock(Mac.descriptor(file),6) == 0 { return file }
+    let _ = Mac.close_lock(file)
+    0
+}
+
+// EVFILT_SIGNAL keeps signal handling out of the Blood and AppKit runtimes.
+// kevent64_s on Darwin is six 64-bit words. Filter -6, EV_ADD, SIGTERM.
+priv fn termination_queue() -> i32 needs { Mac } {
+    let fd = Mac.kqueue()
+    if fd < 0 { return -1 }
+    let change: Vec<u64> = [15,0x1fffa,0,0,0,0]
+    let event: Vec<u64> = Vec.filled(6,0)
+    let timeout: Vec<u64> = [0,0]
+    if Mac.events(fd,change.items.slice(0,6),1,mut event.items.slice_mut(0,6),0,0,timeout.items.slice(0,2)) != 0 {
+        let _ = Mac.close_fd(fd)
+        return -1
+    }
+    let _ = Mac.signal(15,1)
+    fd
+}
+
+priv fn terminating(fd: i32) -> bool needs { Mac } {
+    if fd < 0 { return false }
+    let event: Vec<u64> = Vec.filled(6,0)
+    let timeout: Vec<u64> = [0,0]
+    Mac.events(fd,timeout.items.slice(0,2),0,mut event.items.slice_mut(0,6),1,0,timeout.items.slice(0,2)) == 1
+}
+
+@c_fn("opennaga_watch_termination")
+pub fn watch_termination(_timer: u64, ctx: u64) {
+    provide { Mac } {
+        if terminating((ctx-1).to_i32()) {
+            let _ = send(get(Mac.cls(c"NSApplication"),c"sharedApplication"),c"terminate:",0)
+        }
+    }
+}
+
+priv fn watch_signals(fd: i32) -> u64 needs { Mac,Quartz } {
+    if fd < 0 { return 0 }
+    let info: Vec<u64> = [0,fd.to_u64()+1,0,0,0]
+    let timer = Quartz.timer(0,Quartz.now()+0.2,0.2,0,0,Mac.watch_callback(),mut info.items.slice_mut(0,5))
+    if timer != 0 {
+        for mode in input_modes() { Quartz.add_timer(Quartz.main_loop(),timer,ns(mode)) }
+    }
+    timer
+}
+
+priv fn lifecycle() -> u64 needs { Mac } {
+    Mac.associated(get(Mac.cls(c"NSApplication"),c"sharedApplication"),Mac.sel(c"openNagaState"))
+}
+
+priv fn attach_session(ctx: u64) needs { Mac } {
+    let state = lifecycle()
+    if state != 0 { replace_item(state,0,if ctx == 0 { number(0) } else { ctx }) }
+}
+
+// Stop playback first. Give a held key a bounded chance to come up with its
+// original native mapping and continue filtering paired releases meanwhile.
+priv fn finish_input(ctx: u64) needs { Mac,HID,Quartz,Pad } {
+    if ctx == 0 || value_at(ctx,21) != 0 { return }
+    put(ctx,21,1)
+    reset_work(ctx)
+    let until = std.perf.now_ns()+1200000000
+    while true {
+        pull_pad(ctx)
+        if (physically_down(ctx) & value_at(ctx,13)) == 0 && value_at(ctx,2) == 0 { break }
+        if std.perf.now_ns() >= until { break }
+        let _ = Quartz.run_mode(ns("kCFRunLoopDefaultMode"),0.012,false)
+    }
+}
+
+@c_fn("opennaga_will_quit")
+pub fn will_quit(_self: u64, _cmd: u64, _notification: u64) {
+    provide { Mac,HID,Quartz,Pad } {
+        let state = lifecycle()
+        if state == 0 { return }
+        let ctx = item(state,0)
+        if Mac.bool_arg(ctx,Mac.sel(c"isKindOfClass:"),Mac.cls(c"NSArray")) { finish_input(ctx) }
+        let _ = recover_native(string(item(state,1)))
+        attach_session(0)
+    }
+}
+
+@c_fn("opennaga_launch")
+pub fn detect_login(_self: u64, _cmd: u64, _notification: u64) {
+    provide { Mac } {
+        let manager = get(Mac.cls(c"NSAppleEventManager"),c"sharedAppleEventManager")
+        let event = get(manager,c"currentAppleEvent")
+        let reason = get(send(event,c"paramDescriptorForKeyword:",0x70726474),c"enumCode")
+        // Check both keyAEPropData and the login/service event parameters.
+        if reason == 0x6c676974 || reason == 0x73766974 ||
+            send(event,c"paramDescriptorForKeyword:",0x6c676974) != 0 ||
+            send(event,c"paramDescriptorForKeyword:",0x73766974) != 0 { put(lifecycle(),2,1) }
+    }
+}
+
+// AppKit asks this while handling the open-application Apple event. Some
+// launchers deliver it after the initial launch notifications.
+@c_fn("opennaga_untitled")
+pub fn open_untitled(receiver: u64, cmd: u64, sender: u64) -> bool {
+    detect_login(receiver,cmd,sender)
+    false
+}
+
+priv fn install_lifecycle(app: u64, ledger: str) -> u64 needs { Mac } {
+    let state = make(c"NSMutableArray")
+    append(state,number(0))
+    append(state,ns(ledger))
+    append(state,number(0))
+    Mac.associate(app,Mac.sel(c"openNagaState"),state,1)
+    let cls = Mac.create_class(Mac.cls(c"NSObject"),c"OpenNagaDelegate",0)
+    assert cls != 0
+    assert Mac.method(cls,Mac.sel(c"applicationWillTerminate:"),Mac.quit_callback(),c"v@:@")
+    assert Mac.method(cls,Mac.sel(c"applicationWillFinishLaunching:"),Mac.launch_callback(),c"v@:@")
+    assert Mac.method(cls,Mac.sel(c"applicationDidFinishLaunching:"),Mac.launch_callback(),c"v@:@")
+    assert Mac.bool_method(cls,Mac.sel(c"applicationShouldOpenUntitledFile:"),Mac.untitled_callback(),c"B@:@")
+    Mac.register_class(cls)
+    let delegate = get(cls,c"new")
+    let _ = send(app,c"setDelegate:",delegate)
+    delegate
+}

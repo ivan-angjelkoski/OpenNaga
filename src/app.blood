@@ -1,35 +1,13 @@
 namespace opennaga
 
-priv fn run_buttons(mut a: App) needs { Mac, HID, Quartz, Pad } {
-    if a.session.ctx == 0 { return }
-    if a.config.plate != 2 { pull_pad(a.session.ctx) }
-    let q = item(a.session.ctx,3)
-    while get(q,c"count") > 0 {
-        let i = value_at(q,0)
-        let _ = send(q,c"removeObjectAtIndex:",0)
-        if i >= a.config.plate { continue }
-        let b = a.config.profiles[a.active].bindings[offset(a.config.plate)+i]
-        a.pending = b.steps.clone()
-        a.step = 0
-        a.due = 0
-        a.note = "Button ${i+1}   ·   ${caption(b)}"
-        if yes(a.window,c"isKeyWindow") && !a.record && a.tab == 0 { select_button(mut a,i) }
+priv fn tick(mut a: App, check_device: bool) needs { Mac, HID, Quartz, Pad } {
+    if a.record && !yes(a.window,c"isKeyWindow") {
+        a.record = false
+        a.record_key = 0
         a.dirty = true
     }
-    if a.step < a.pending.len() && std.perf.now_ns() >= a.due {
-        if !post(a.pending[a.step]) {
-            pause(mut a)
-            a.note = "Shortcut unavailable. Check Accessibility."
-            a.dirty = true
-            return
-        }
-        a.step += 1
-        a.due = std.perf.now_ns()+100000000
-    }
-}
-
-priv fn tick(mut a: App, check_device: bool) needs { Mac, HID, Quartz, Pad } {
     if check_device {
+        if a.recovering { a.recovering = !recover_native(a.ledger) }
         let status = login_status()
         if status != a.login {
             a.login = status
@@ -48,11 +26,10 @@ priv fn tick(mut a: App, check_device: bool) needs { Mac, HID, Quartz, Pad } {
             if a.config.remapping { enable(mut a,false) }
             a.dirty = true
         }
-        if a.session.tap != 0 && !Quartz.enabled(a.session.tap) {
-            pause(mut a)
-            a.note = "macOS stopped remapping. Enable it to retry."
-            a.dirty = true
-        }
+    }
+    if a.next_retry != 0 && std.perf.now_ns() >= a.next_retry && a.config.remapping {
+        enable(mut a,false)
+        a.dirty = true
     }
     let front = get(get(Mac.cls(c"NSWorkspace"),c"sharedWorkspace"),c"frontmostApplication")
     let id = string(get(front,c"bundleIdentifier"))
@@ -60,9 +37,12 @@ priv fn tick(mut a: App, check_device: bool) needs { Mac, HID, Quartz, Pad } {
     if a.active != active {
         a.active = active
         a.dirty = true
-        sync_input(a)
+        sync_input(mut a)
     }
     run_buttons(mut a)
+    if a.session.mapping.deferred || (a.session.mapping.retry != 0 && std.perf.now_ns() >= a.session.mapping.retry) {
+        sync_input(mut a)
+    }
 }
 
 priv fn drain(mut a: App) -> bool needs { Mac, HID, Quartz, Pad } {
@@ -85,21 +65,27 @@ priv fn pump(app: u64, mut a: App, wait: f64) -> bool needs { Mac, HID, Quartz, 
     let date = Mac.real(Mac.cls(c"NSDate"),Mac.sel(c"dateWithTimeIntervalSinceNow:"),wait)
     let event = Mac.event(app,Mac.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),std.u64.MAX,date,ns("kCFRunLoopDefaultMode"),true)
     if event != 0 {
-        if get(event,c"type") == 10 && yes(a.window,c"isKeyWindow") {
+        let kind = get(event,c"type")
+        if kind == 12 && a.record && yes(a.window,c"isKeyWindow") {
+            record_flags(mut a,get(event,c"keyCode") % 65536,get(event,c"modifierFlags"))
+        }
+        if kind == 10 && yes(a.window,c"isKeyWindow") {
             let key = get(event,c"keyCode") % 65536
             let mods = get(event,c"modifierFlags")/131072%16
-            if a.record {
+            if (a.record || a.picking) && key == 53 {
                 a.record = false
-                if key != 53 && key <= 127 {
-                    if a.draft.action != 20 { a.draft = preset(19) }
-                    a.draft.steps.push(Chord { key,mods })
-                    a.note = "Apply to save your shortcut."
-                }
+                a.record_key = 0
+                a.picking = false
                 a.dirty = true
-                return true
+                return drain(mut a)
             }
-            if mods == 8 && key == 12 { return false }
-            if mods == 8 && key == 13 {
+            if a.record && key <= 127 {
+                choose_chord(mut a,Chord { key,mods })
+                return drain(mut a)
+            }
+            let command = if mods == 8 { string(get(get(event,c"characters"),c"lowercaseString")) } else { "" }
+            if command == "q" { return false }
+            if command == "w" {
                 let _ = send(a.window,c"orderOut:",0)
                 return true
             }
@@ -127,10 +113,13 @@ priv fn click(mut a: App, id: u64) needs { Mac, HID, Quartz, Pad } {
     assert drain(mut a)
 }
 
-priv fn launch(config: Config, path: str, smoke: bool, note: str) needs { Mac, HID, Quartz, Pad, std.sys.Stdio } {
+priv fn launch(config: Config, path: str, ledger: str, smoke: bool, note: str) needs { Mac, HID, Quartz, Pad, std.sys.Stdio } {
     let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
     let app = get(Mac.cls(c"NSApplication"),c"sharedApplication")
     let _ = send(app,c"setActivationPolicy:",1)
+    let delegate = install_lifecycle(app,ledger)
+    let fd = if smoke { -1 } else { termination_queue() }
+    let watcher = watch_signals(fd)
     let _ = get(app,c"finishLaunching")
     let window = Mac.window(get(Mac.cls(c"NSWindow"),c"alloc"),Mac.sel(c"initWithContentRect:styleMask:backing:defer:"),bounds(0.0,0.0,1080.0,650.0),32775,2,false)
     let _ = send(window,c"setTitle:",ns("OpenNaga"))
@@ -148,13 +137,28 @@ priv fn launch(config: Config, path: str, smoke: bool, note: str) needs { Mac, H
     wire(anchor,queue,1)
     let resource = Mac.two(get(Mac.cls(c"NSBundle"),c"mainBundle"),Mac.sel(c"pathForResource:ofType:"),ns("trinity"),ns("png"))
     let image = send(get(Mac.cls(c"NSImage"),c"alloc"),c"initWithContentsOfFile:",resource)
-    let a = App { window,queue,image,device: device_id(),path: path.clone(),config: config.clone(),note: note.clone(),current: [.None,.None,.None],original: [.None,.None,.None],choice: [0,0,0] }
+    let a = App { ledger: ledger.clone(),window,queue,image,device: device_id(),path: path.clone(),config: config.clone(),note: note.clone(),current: [.None,.None,.None],original: [.None,.None,.None],choice: [0,0,0] }
     a.login = login_status()
     select_button(mut a,0)
+    if !smoke { a.recovering = !recover_native(ledger) }
     if !smoke && a.config.remapping { enable(mut a,false) }
     assert drain(mut a)
-    show(window)
+    let running = true
+    if !smoke && a.login == 1 {
+        // Let the launch Apple event arrive before deciding whether to focus.
+        for _i in 0..6 {
+            running = pump(app,mut a,0.03)
+            if !running || value_at(lifecycle(),2) != 0 { break }
+        }
+    }
+    if running && (smoke || value_at(lifecycle(),2) == 0 || a.session.error == 2 || a.session.error == 3) { show(window) }
     if smoke {
+        check_layouts()
+        let ctx = input_context(12,0)
+        attach_session(ctx)
+        let _ = send(delegate,c"applicationWillTerminate:",0)
+        assert value_at(ctx,21) == 1
+        let _ = get(ctx,c"release")
         assert image != 0 && login_service() != 0
         std.sys.Stdio.eprintln("Login service status ${a.login}")
         for _i in 0..6 { assert pump(app,mut a,0.03) }
@@ -164,6 +168,28 @@ priv fn launch(config: Config, path: str, smoke: bool, note: str) needs { Mac, H
         click(mut a,101)
         assert a.config.plate == 12 && a.index == 1
         snapshot(a,"design/actual-grid.png")
+        click(mut a,103)
+        click(mut a,46)
+        assert a.picking
+        snapshot(a,"design/actual-keyboard.png")
+        click(mut a,261)
+        assert held_key(a.draft) == 61 && !a.picking
+        assert a.config.profiles[0].bindings[12].action == 0
+        click(mut a,43)
+        assert held_key(a.config.profiles[0].bindings[12]) == 61
+        snapshot(a,"design/actual-option.png")
+        click(mut a,46)
+        click(mut a,190)
+        click(mut a,324)
+        assert describe(a.draft.steps[0]) == "⌃ →"
+        click(mut a,41)
+        record_flags(mut a,61,0x80040)
+        assert a.record && a.record_key == 61
+        record_flags(mut a,61,0)
+        assert !a.record && held_key(a.draft) == 61
+        click(mut a,46)
+        click(mut a,46)
+        assert !a.picking && held_key(a.draft) == 61
         click(mut a,21)
         click(mut a,101)
         snapshot(a,"design/actual-ring.png")
@@ -181,16 +207,20 @@ priv fn launch(config: Config, path: str, smoke: bool, note: str) needs { Mac, H
         std.sys.Stdio.eprintln("OpenNaga smoke passed · USB ${a.device}")
     } else {
         let next: u64 = 0
-        while true {
+        while running && !terminating(fd) {
             let frame = get(Mac.cls(c"NSAutoreleasePool"),c"new")
             defer { let _ = get(frame,c"drain") }
             let now = std.perf.now_ns()
             tick(mut a,now >= next)
             if now >= next { next = now + 1500000000 }
-            if !pump(app,mut a,if a.session.ctx == 0 { 0.35 } else { 0.012 }) { break }
+            if !pump(app,mut a,if a.session.ctx == 0 { 0.25 } else { 0.04 }) { break }
         }
     }
     stop(mut a.session)
+    if watcher != 0 { Quartz.invalidate_timer(watcher); HID.release(watcher) }
+    if fd >= 0 { let _ = Mac.close_fd(fd) }
+    let _ = send(app,c"setDelegate:",0)
+    let _ = get(delegate,c"release")
     let _ = get(image,c"release")
     let _ = get(window,c"release")
     let _ = get(pool,c"drain")
@@ -202,6 +232,9 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.I
         return
     }
     let smoke = std.os.args().contains("--smoke")
+    let lock: u64 = 0
+    defer { provide { Mac } { if lock != 0 { let _ = Mac.close_lock(lock) } } }
+    let ledger = ""
     let path = ""
     let config = defaults()
     let note = ""
@@ -209,6 +242,16 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.I
         // Keep the original settings location for upgrades from Naga.
         let dir = std.path.join(std.sys.Env.var("HOME") ?? "", "Library/Application Support/Naga")
         std.sys.Fs.make_dir_all(dir)?
+        provide { Mac } {
+            let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+            lock = acquire_lock(std.path.join(dir,"remapper.lock"))
+            let _ = get(pool,c"drain")
+        }
+        if lock == 0 {
+            std.sys.Stdio.eprintln("OpenNaga is already running or the settings directory is locked. Quit the other copy first.")
+            return
+        }
+        ledger = std.path.join(dir,"native-owner.json")
         path = std.path.join(dir,"profiles.json")
         if std.sys.Fs.exists(path)? {
             let json = std.sys.Fs.read_text(path) ?? ""
@@ -225,12 +268,20 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.I
             let tmp = std.r#test.TempDir.with_prefix("opennaga-smoke")?
             defer { let _ = std.r#test.TempDir.close(move tmp) ?? () }
             let test_path = std.path.join(tmp.path(),"profiles.json")
-            launch(config,test_path,true,note)
+            let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+            let file = std.path.join(tmp.path(),"test.lock")
+            let first = acquire_lock(file)
+            assert first != 0 && acquire_lock(file) == 0
+            assert Mac.close_lock(first) == 0
+            check_receipt(std.path.join(tmp.path(),"owner.json"))
+            let _ = get(pool,c"drain")
+            launch(config,test_path,"",true,note)
             let data = std.sys.Fs.read_text(test_path) ?? ""
             let restored: Config = std.json.decode(data) ?? defaults()
             assert valid(restored) && restored.light && restored.plate == 7
             assert restored.profiles[0].bindings[3].action == 2
+            assert held_key(restored.profiles[0].bindings[12]) == 61
             std.sys.Stdio.eprintln("Saved and reloaded temporary profile")
-        } else { launch(config,path,false,note) }
+        } else { launch(config,path,ledger,false,note) }
     }
 }

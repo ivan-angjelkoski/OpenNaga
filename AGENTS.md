@@ -7,7 +7,7 @@ OpenNaga is a macOS menu bar utility for a wired Razer Naga Trinity (USB 1532:00
 - Run Blood 0.0.25 at the repository root. Keep `package.blood`, the FFI allowlist and framework links there. Application code lives in `src/` under the shared `opennaga` namespace. Use Blood's existing FFI for native APIs.
 - `src/app.blood` owns startup, the event loop, configuration loading and the smoke test. `src/model.blood` defines profiles, bindings, validation and defaults.
 - `src/mac.blood` provides AppKit runtime calls. `src/main.blood`, `src/ui.blood` and `src/settings.blood` render the editor. `src/login.blood` handles SMAppService.
-- `src/input.blood` and `src/keypad.blood` handle input filtering and numbered plates. `src/hid.blood` and `src/device.blood` handle device discovery and reports.
+- `src/input.blood` and `src/keypad.blood` handle input filtering on every plate. `src/engine.blood` services queues and timed actions. `src/lifecycle.blood` owns launch, termination and the single-instance lock. `src/ownership.blood` verifies recovery records. `src/layout.blood` resolves named commands. `src/shortcuts.blood` manages key selection and modifier transitions. Keep button releases paired with the key chosen at press time, including across changes to the active profile. `src/native_keys.blood` manages the Trinity’s per-service modifier mappings. Verify both keypad services at the matched USB location before writing, leave pre-existing mappings alone and remove only OpenNaga’s own mappings on teardown. `src/hid.blood` and `src/device.blood` handle device discovery and reports.
 - `assets/` contains app resources. `docs/` contains public screenshots and the [distribution plan](docs/distribution.md). Generated screenshots in `design/`, app bundles and `dist/` are local outputs.
 
 ## Build and test
@@ -22,7 +22,7 @@ blood lint
 ./OpenNaga.app/Contents/MacOS/OpenNaga --smoke
 ```
 
-Quit any running copy before rebuilding it in place. To leave a working copy alone, use `OPENNAGA_SIGN_IDENTITY=- ./build.sh build/OpenNaga.app` and run the smoke executable from that bundle. Smoke mode uses a temporary profile and needs a graphical macOS session. It must never enable remapping, change login items or write to the device. Report hardware checks separately from automated tests.
+Quit any running copy before rebuilding it in place. To leave a working copy alone, use `OPENNAGA_SIGN_IDENTITY=- ./build.sh build/OpenNaga.app` and run the smoke executable from that bundle. Smoke mode uses a temporary profile and needs a graphical macOS session. It must never enable remapping, change login items or write to the device. Report [hardware checks](docs/pre-pr-testing.md) separately from automated tests.
 
 For packaging changes, run `./package-dmg.sh --preview` and verify the checksum from `dist/`. The manual [Actions workflow](.github/workflows/dmg.yml) exercises the same preview on a hosted Mac. Keep compiler versions and archive checksums in sync when upgrading Blood.
 

@@ -5,9 +5,13 @@ priv struct App {
     queue: u64
     image: u64
     device: u64
+    ledger: str = ""
+    recovering: bool = false
     path: str
     config: Config
     session: Session = Session {}
+    next_retry: u64 = 0
+    attempts: u64 = 0
     login: u64 = 0
     tab: u64 = 0
     profile: u64 = 0
@@ -15,15 +19,15 @@ priv struct App {
     index: u64 = 0
     draft: Binding = Binding {}
     record: bool = false
+    record_key: u64 = 0
+    picking: bool = false
+    pick_mods: u64 = 0
     note: str = ""
     current: Vec<Option<u64>>
     original: Vec<Option<u64>>
     choice: Vec<u64>
     color: u64 = 1
     applied_color: Option<u64> = .None
-    pending: Vec<Chord> = []
-    step: u64 = 0
-    due: u64 = 0
     dirty: bool = true
 }
 
@@ -41,10 +45,10 @@ priv fn redraw(a: App) needs { Mac } {
     txt(v,252.0,66.0,400.0,if connected { "Connected   ·   USB" } else { "Disconnected   ·   Edit offline" },12.5,v.muted,false)
     let on = a.session.ctx != 0
     let waiting = !connected && a.config.remapping
-    pill(v,2,869.0,40.0,181.0,if on || (!connected && a.config.remapping) { "Pause remapping" } else { "Enable remapping" },!on)
+    pill(v,2,869.0,40.0,181.0,if on || a.next_retry != 0 || (!connected && a.config.remapping) { "Pause remapping" } else { "Enable remapping" },!on)
     line(v,206.0,98.0,874.0,1.0,v.line)
     if a.tab == 0 || a.tab == 3 {
-        layout(v,a)
+        if a.picking { keyboard_picker(v,a) } else { layout(v,a) }
         inspector(v,a)
     } else { settings(v,a) }
     line(v,206.0,579.0,874.0,1.0,v.line)
@@ -59,6 +63,8 @@ priv fn redraw(a: App) needs { Mac } {
 priv fn select_button(mut a: App, i: u64) {
     a.index = i
     a.record = false
+    a.record_key = 0
+    a.picking = false
     a.draft = a.config.profiles[a.profile].bindings[offset(a.config.plate)+i].clone()
     if a.tab == 3 && a.draft.action != 20 { a.draft = preset(20) }
 }
@@ -68,17 +74,33 @@ priv fn save(mut a: App) needs { Mac } {
         a.note = "Temporary changes only. Check the profiles file."
         return
     }
-    let json = std.json.encode(a.config)
-    let data = send(ns(json),c"dataUsingEncoding:",4)
-    if Mac.two(data,Mac.sel(c"writeToFile:atomically:"),ns(a.path),1) & 1 == 0 {
+    if !write_text(a.path,std.json.encode(a.config)) {
         a.note = "Could not save. Changes are in memory only."
     }
 }
 
-priv fn sync_input(a: App) needs { Mac } {
+priv fn sync_input(mut a: App) needs { Mac,HID,Quartz,Pad } {
     if a.session.ctx != 0 {
+        pulse(a.session.ctx)
         put(a.session.ctx,0,a.config.plate)
-        put(a.session.ctx,1,mask(a.config,a.active))
+        let desired = native_keys(a.config,a.active)
+        let pressed = physically_down(a.session.ctx)
+        let retry = a.session.mapping.retry != 0
+        if !update_native(mut a.session.mapping,desired,pressed) {
+            if a.session.mapping.cleanup_failed {
+                pause(mut a)
+                a.session.error = 4
+                schedule_retry(mut a)
+                a.note = "Could not clear a native modifier. Reconnect the Trinity."
+                return
+            }
+            a.note = "Native modifiers unavailable. Using shortcut events."
+            a.dirty = true
+        } else if retry && a.session.mapping.installed != 0 {
+            a.note = "Native modifier mapping restored."
+            a.dirty = true
+        }
+        configure_buttons(a.session.ctx,a.config,a.active,a.session.mapping.installed)
     }
 }
 
@@ -115,22 +137,47 @@ priv fn show(window: u64) needs { Mac } {
 }
 
 priv fn pause(mut a: App) needs { Mac, HID, Quartz, Pad } {
+    a.next_retry = 0
     stop(mut a.session)
-    a.pending.clear()
-    a.step = 0
-    a.note = "Remapping paused."
+    if read_owner(a.ledger).is_some() { a.recovering = true }
+    a.note = if a.recovering { "Waiting to clear the previous Trinity mapping." } else { "Remapping paused." }
+}
+
+priv fn retry_delay(attempt: u64) -> u64 {
+    500000000 << (if attempt < 5 { attempt } else { 5 })
+}
+
+priv fn retryable(error: u64) -> bool { error == 1 || error == 4 || error == 5 }
+
+priv fn schedule_retry(mut a: App) {
+    a.next_retry = 0
+    if a.config.remapping && a.device != 0 && retryable(a.session.error) {
+        a.next_retry = std.perf.now_ns()+retry_delay(a.attempts)
+        a.attempts += 1
+        a.note = "Waiting for Trinity input. Retrying automatically."
+    } else { a.attempts = 0 }
 }
 
 priv fn enable(mut a: App, prompt: bool) needs { Mac, HID, Quartz, Pad } {
     if a.session.ctx != 0 { return }
+    if a.recovering {
+        a.session.error = 4
+        schedule_retry(mut a)
+        a.note = "Waiting for the previous Trinity mapping to clear."
+        return
+    }
     a.session = start(a.config.plate,mask(a.config,a.active),prompt)
+    a.session.mapping.ledger = a.ledger.clone()
+    attach_session(a.session.ctx)
     a.note = match a.session.error {
         1 => if a.config.remapping { "Remapping will resume when the Trinity connects." } else { "Connect one Naga Trinity." }
         2 => "Allow Input Monitoring for OpenNaga, then quit and reopen the app."
         3 => "Allow Accessibility for OpenNaga, then try Enable remapping again."
-        4 => "Could not open both Trinity keypad interfaces. Reconnect the mouse and retry."
+        4 => "Could not open the Trinity input interfaces. Reconnect the mouse and retry."
         _ => if a.config.plate == 2 { "Remapping enabled." } else { "Keypad connected. Remapping enabled." }
     }
+    schedule_retry(mut a)
+    sync_input(mut a)
 }
 
 priv fn confirm(title: str, detail: str, action: str) -> bool needs { Mac } {
@@ -146,9 +193,28 @@ priv fn act(mut a: App, id: u64, selection: u64) needs { Mac, HID, Quartz, Pad }
     a.dirty = true
     a.note = ""
     a.record = false
+    a.record_key = 0
+    if a.picking && id >= 190 && id < 194 {
+        let bits: Vec<u64> = [2,4,1,8]
+        let bit = bits[id-190]
+        if a.pick_mods & bit != 0 { a.pick_mods -= bit } else { a.pick_mods += bit }
+        return
+    }
+    if a.picking && id >= 200 && id <= 327 {
+        let key = id-200
+        let mods = if modifier_flags(key) != 0 { 0 } else { a.pick_mods }
+        choose_chord(mut a,Chord { key,mods })
+        return
+    }
+    if id == 46 {
+        a.picking = !a.picking
+        a.pick_mods = 0
+        return
+    }
+    a.picking = false
     if id == 1 { show(a.window) }
     else if id == 2 {
-        if a.session.ctx != 0 || (a.device == 0 && a.config.remapping) {
+        if a.session.ctx != 0 || a.next_retry != 0 || (a.device == 0 && a.config.remapping) {
             pause(mut a)
             a.config.remapping = false
             save(mut a)
@@ -200,7 +266,7 @@ priv fn act(mut a: App, id: u64, selection: u64) needs { Mac, HID, Quartz, Pad }
     } else if id >= 100 && id < 100 + a.config.plate { select_button(mut a,id-100) }
     else if id == 40 && selection < names().len() {
         a.draft = preset(selection)
-        if selection == 19 { a.record = true }
+        if selection == 19 { a.record = true; a.picking = true; a.pick_mods = 0 }
     } else if id == 41 {
         if a.draft.action == 20 && a.draft.steps.len() >= 8 { a.note = "Eight steps maximum." }
         else { a.record = true }
@@ -209,7 +275,7 @@ priv fn act(mut a: App, id: u64, selection: u64) needs { Mac, HID, Quartz, Pad }
         a.note = "Apply to restore the original button."
     } else if id == 43 {
         if a.draft.action >= 19 && a.draft.steps.is_empty() {
-            a.note = "Record a shortcut first."
+            a.note = "Choose or record a shortcut first."
             return
         }
         a.config.profiles[a.profile].bindings[offset(a.config.plate)+a.index] = a.draft.clone()
@@ -233,5 +299,5 @@ priv fn act(mut a: App, id: u64, selection: u64) needs { Mac, HID, Quartz, Pad }
     } else if (id >= 60 && id <= 92 && id%10 < 3) || (id >= 120 && id <= 130) {
         hardware(mut a,id,selection)
     }
-    sync_input(a)
+    sync_input(mut a)
 }

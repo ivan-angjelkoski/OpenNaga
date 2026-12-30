@@ -1,0 +1,238 @@
+namespace opennaga
+
+// Convert a standalone left/right modifier to a USB keyboard usage.
+// HID remapping happens before apps decide whether a modifier is a chord.
+priv fn modifier_usage(key: u64) -> u64 {
+    match key {
+        59 => 0xe0
+        56 => 0xe1
+        58 => 0xe2
+        55 => 0xe3
+        62 => 0xe4
+        60 => 0xe5
+        61 => 0xe6
+        54 => 0xe7
+        _ => 0
+    }
+}
+
+priv fn native_keys(c: Config, active: u64) -> Vec<u64> {
+    let keys: Vec<u64> = Vec.filled(12,0)
+    if c.plate == 2 { return keys }
+    for i in 0..c.plate {
+        let binding = c.profiles[active].bindings[offset(c.plate)+i]
+        keys[i] = modifier_usage(held_key(binding))
+    }
+    keys
+}
+
+priv fn native_mask(keys: Vec<u64>) -> u64 {
+    let bits: u64 = 0
+    for i in 0..keys.len() {
+        if keys[i] != 0 { bits = bits | (1 << i) }
+    }
+    bits
+}
+
+priv struct NativeKeys {
+    ledger: str = ""
+    retry: u64 = 0
+    attempts: u64 = 0
+    location: u64 = 0
+    client: u64 = 0
+    services: u64 = 0
+    targets: Vec<u64> = []
+    requested: Vec<u64> = []
+    installed: u64 = 0
+    deferred: bool = false
+    cleanup_failed: bool = false
+}
+
+priv fn service_number(service: u64, name: str) -> u64 needs { Mac,HID } {
+    let n = HID.service_get(service,ns(name))
+    if n == 0 { return 0 }
+    defer HID.release(n)
+    get(n,c"unsignedLongLongValue")
+}
+
+priv fn trinity_keypad(service: u64, location: u64) -> bool needs { Mac,HID } {
+    location != 0 && service_number(service,"VendorID") == 5426 &&
+        service_number(service,"ProductID") == 103 &&
+        service_number(service,"LocationID") == location &&
+        service_number(service,"PrimaryUsagePage") == 1 &&
+        service_number(service,"PrimaryUsage") == 6
+}
+
+// Only use the two keyboard services at this mouse's USB location. Never
+// replace a pre-existing map, or clear a map someone changed while running.
+priv fn map_matches(service: u64, expected: u64) -> bool needs { Mac,HID } {
+    let current = HID.service_get(service,ns("UserKeyMapping"))
+    defer { if current != 0 { HID.release(current) } }
+    same_mapping(current,expected)
+}
+
+priv fn same_mapping(current: u64, expected: u64) -> bool needs { Mac } {
+    if current == 0 { return expected == 0 }
+    if !Mac.bool_arg(current,Mac.sel(c"isKindOfClass:"),Mac.cls(c"NSArray")) { return false }
+    if expected == 0 { return get(current,c"count") == 0 }
+    Mac.bool_arg(current,Mac.sel(c"isEqual:"),expected)
+}
+
+priv fn make_map(keys: Vec<u64>) -> u64 needs { Mac } {
+    let list = make(c"NSMutableArray")
+    for usage in 30..99 {
+        let .Some(i) = thumb(usage.to_u32()) else { continue }
+        if keys[i] == 0 { continue }
+        let pair = make(c"NSMutableDictionary")
+        let _ = Mac.two(pair,Mac.sel(c"setObject:forKey:"),number(0x700000000+usage),ns("HIDKeyboardModifierMappingSrc"))
+        let _ = Mac.two(pair,Mac.sel(c"setObject:forKey:"),number(0x700000000+keys[i]),ns("HIDKeyboardModifierMappingDst"))
+        append(list,pair)
+    }
+    list
+}
+
+priv fn clear_native(mut map: NativeKeys) needs { Mac,HID } {
+    let failed = map.cleanup_failed
+    if map.installed != 0 {
+        failed = !remove_owned(map.targets,map.requested)
+        if !failed { let _ = write_text(map.ledger,"") }
+    }
+    if map.services != 0 { HID.release(map.services) }
+    if map.client != 0 { HID.release(map.client) }
+    let location = map.location
+    map = NativeKeys { location,cleanup_failed: failed,ledger: map.ledger.clone() }
+}
+
+priv fn install_native(mut map: NativeKeys) -> bool needs { Mac,HID,Quartz } {
+    if map.ledger.is_empty() { return false }
+    map.client = HID.simple_client(0)
+    if map.client == 0 { return false }
+    map.services = HID.service_list(map.client)
+    if map.services == 0 { return false }
+    for i in 0..Quartz.count(map.services) {
+        let service = Quartz.at(map.services,i)
+        if trinity_keypad(service,map.location) { map.targets.push(service) }
+    }
+    if map.targets.len() != 2 { return false }
+    for service in map.targets {
+        if !map_matches(service,0) { return false }
+    }
+    let owner = Ownership { boot: boot_session(),location: map.location,ids: registry_ids(map.targets),keys: map.requested.clone() }
+    if !valid_owner(owner) || !write_text(map.ledger,std.json.encode(owner)) { return false }
+    let entries = make_map(map.requested)
+    map.installed = native_mask(map.requested)
+    for service in map.targets {
+        let _ = HID.service_set(service,ns("UserKeyMapping"),entries)
+        if !map_matches(service,entries) { return false }
+    }
+    true
+}
+
+priv fn update_native(mut map: NativeKeys, keys: Vec<u64>, pressed: u64) -> bool needs { Mac,HID,Quartz } {
+    let same = map.requested == keys
+    if same && (map.retry == 0 || std.perf.now_ns() < map.retry) {
+        map.deferred = false
+        return true
+    }
+    if pressed & (map.installed | native_mask(keys)) != 0 {
+        map.deferred = true
+        return true
+    }
+    let attempt = if same { map.attempts } else { 0 }
+    clear_native(mut map)
+    if map.cleanup_failed { return false }
+    map.requested = keys.clone()
+    if native_mask(keys) == 0 || install_native(mut map) { return true }
+    // Roll back a partial install before falling back to Quartz.
+    clear_native(mut map)
+    map.requested = keys.clone()
+    map.retry = std.perf.now_ns()+retry_delay(attempt)
+    map.attempts = attempt+1
+    false
+}
+
+test "numbered plate native map only takes single modifier bindings" {
+    let c = defaults()
+    c.plate = 12
+    let binding = Binding {action: 19,steps: [Chord {key: 61,mods: 0}]}
+    c.profiles[0].bindings[12] = binding.clone()
+    c.profiles[0].bindings[13] = Binding {action: 19,steps: [Chord {key: 4,mods: 4}]}
+    let keys = native_keys(c,0)
+    assert native_mask(keys) == 8 && keys[3] == 0xe6
+    assert mask(c,0) == 27
+    c.plate = 7
+    assert native_mask(native_keys(c,0)) == 0
+    c.plate = 2
+    c.profiles[0].bindings[0] = binding.clone()
+    assert native_mask(native_keys(c,0)) == 0
+}
+
+test "button 4 maps only digit and keypad four to right Option" {
+    provide { Mac } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let keys: Vec<u64> = Vec.filled(12,0)
+        keys[3] = 0xe6
+        let pairs = make_map(keys)
+        assert get(pairs,c"count") == 2
+        for i in 0..2 {
+            let pair = item(pairs,i)
+            let src = send(pair,c"objectForKey:",ns("HIDKeyboardModifierMappingSrc"))
+            let dst = send(pair,c"objectForKey:",ns("HIDKeyboardModifierMappingDst"))
+            assert get(src,c"unsignedLongLongValue") == (if i == 0 { 0x700000021 } else { 0x70000005c })
+            assert get(dst,c"unsignedLongLongValue") == 0x7000000e6
+        }
+    }
+}
+
+test "switching profiles waits for release before changing a held native mapping" {
+    provide { Mac,HID,Quartz } {
+        let keys: Vec<u64> = Vec.filled(12,0)
+        keys[3] = 0xe6
+        let map = NativeKeys { requested: keys.clone(),installed: 8 }
+        let empty: Vec<u64> = Vec.filled(12,0)
+        assert update_native(mut map,empty,8)
+        assert map.installed == 8 && map.deferred
+        assert update_native(mut map,keys,8)
+        assert !map.deferred && map.installed == 8
+    }
+}
+
+test "only install over a blank mapping and only clear our unchanged mapping" {
+    provide { Mac } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let keys: Vec<u64> = Vec.filled(12,0)
+        assert same_mapping(0,0) && same_mapping(make_map(keys),0)
+        assert !same_mapping(ns("unexpected"),0)
+        keys[3] = 0xe6
+        let installed = make_map(keys)
+        assert !same_mapping(installed,0)
+        assert same_mapping(installed,make_map(keys))
+        keys[3] = 0xe2
+        assert !same_mapping(make_map(keys),installed)
+        keys[3] = 0xe6
+        keys[2] = 0xe0
+        assert !same_mapping(make_map(keys),installed)
+        assert !same_mapping(0,installed)
+    }
+}
+
+test "deferred native change completes on release and failed installs retry" {
+    provide { Mac,HID,Quartz } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let keys: Vec<u64> = Vec.filled(12,0)
+        keys[3] = 0xe6
+        let map = NativeKeys { requested: keys.clone(),installed: 8 }
+        let empty: Vec<u64> = Vec.filled(12,0)
+        assert update_native(mut map,empty,8) && map.deferred
+        assert update_native(mut map,empty,0) && !map.deferred && map.installed == 0
+        // An empty ledger path refuses before creating a real HID client.
+        assert !update_native(mut map,keys,0)
+        assert map.retry != 0 && map.attempts == 1 && map.installed == 0
+        map.retry = 1
+        assert !update_native(mut map,keys,0) && map.attempts == 2
+        assert update_native(mut map,empty,0) && map.retry == 0
+    }
+}

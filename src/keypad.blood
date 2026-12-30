@@ -1,7 +1,7 @@
 namespace opennaga
 
-// Only open the two keyboard collections of the matched USB Trinity. Reading
-// queues synchronously avoids both event-tap attribution and run-loop teardown.
+// Open the matched Trinity pointer or both of its keyboard collections.
+// Observe only side-button elements. No private sender metadata is needed.
 priv extern service Pad {
     fn create(allocator: u64, device: u64, depth: u64, options: u32) -> u64 = "IOHIDQueueCreate"
     fn add(q: u64, el: u64) = "IOHIDQueueAddElement"
@@ -10,7 +10,9 @@ priv extern service Pad {
     fn end(q: u64) = "IOHIDQueueStop"
     fn poll(q: u64) -> u64 = "IOHIDQueueCopyNextValue"
     fn element(value: u64) -> u64 = "IOHIDValueGetElement"
+    fn ticks() -> u64 = "mach_absolute_time"
     fn time(event: u64) -> u64 = "CGEventGetTimestamp"
+    fn set_time(event: u64, time: u64) = "CGEventSetTimestamp"
     fn timebase(@ptr mut scale: [u32]) -> i32 = "mach_timebase_info"
 }
 
@@ -22,6 +24,23 @@ priv fn thumb(usage: u32) -> Option<u64> {
     if usage == 86 { return .Some(10) }
     if usage == 87 { return .Some(11) }
     .None
+}
+
+priv fn button_index(pair: bool, el: u64) -> Option<u64> needs { Quartz } {
+    let usage = Quartz.usage(el)
+    if pair {
+        if Quartz.page(el) == 9 && (usage == 4 || usage == 5) { return .Some(usage.to_u64()-4) }
+        return .None
+    }
+    if Quartz.page(el) == 7 { return thumb(usage) }
+    .None
+}
+
+priv fn button_code(pair: bool, i: u64, usage: u32) -> u64 {
+    if pair { return i+3 }
+    let codes: Vec<u64> = [18,19,20,21,23,22,26,28,25,29,27,24]
+    let pad: Vec<u64> = [83,84,85,86,87,88,89,91,92,82,78,69]
+    if usage >= 86 { pad[i] } else { codes[i] }
 }
 
 // Use shared access. macOS refuses exclusive keyboard opens for a normal user.
@@ -38,15 +57,15 @@ priv fn attach_pad(ctx: u64, s: u32) -> bool needs { Mac, HID, Quartz, Pad } {
     let q = Pad.create(0,dev,128,0)
     if q == 0 { return false }
     defer { if !ok { HID.release(q) } }
+    let pair = value_at(ctx,0) == 2
     let buttons: u64 = 0
     for j in 0..Quartz.count(elements) {
         let el = Quartz.at(elements,j)
-        if Quartz.page(el) != 7 { continue }
-        let .Some(i) = thumb(Quartz.usage(el)) else { continue }
+        let .Some(i) = button_index(pair,el) else { continue }
         Pad.add(q,el)
         if Pad.contains(q,el) { buttons = buttons | (1 << i) }
     }
-    if buttons != 4095 { return false }
+    if buttons != (if pair { 3 } else { 4095 }) { return false }
     append(item(ctx,4),number(dev))
     append(item(ctx,7),number(q))
     Pad.begin(q)
@@ -79,29 +98,89 @@ priv fn pad_transition(ctx: u64, port: u64, i: u64, down: bool) -> bool needs { 
     next & both == 0
 }
 
+priv fn hid_ns(ctx: u64, ticks: u64) -> u64 needs { Mac } {
+    let scale = value_at(ctx,10)
+    let divisor = value_at(ctx,11)
+    ticks/divisor*scale + (ticks%divisor)*scale/divisor
+}
+
+priv fn queue_edge(ctx: u64, i: u64, down: bool, code: u64, stamp: u64) needs { Mac } {
+    put(item(ctx,if down { 8 } else { 6 }),i,stamp)
+    put(item(ctx,if down { 5 } else { 27 }),i,code)
+    let output = item(ctx,3)
+    if get(output,c"count") >= 64 {
+        put(ctx,31,1)
+        return
+    }
+    append(output,number(if down { i } else { 16+i }))
+}
+
 priv fn pull_pad(ctx: u64) needs { Mac, HID, Quartz, Pad } {
     let queues = item(ctx,7)
-    let stamps = item(ctx,8)
+    let plate = value_at(ctx,0)
     for port in 0..get(queues,c"count") {
         let q = value_at(queues,port)
-        for _n in 0..128 {
+        for n in 0..128 {
             let value = Pad.poll(q)
             if value == 0 { break }
             defer HID.release(value)
-            let usage = Quartz.usage(Pad.element(value))
-            let .Some(i) = thumb(usage) else { continue }
+            if n == 127 { put(ctx,31,1) }
+            let el = Pad.element(value)
+            let .Some(i) = button_index(plate == 2,el) else { continue }
             let down = Quartz.integer(value) != 0
-            if !pad_transition(ctx,port,i,down) { continue }
-            if i >= value_at(ctx,0) || !down { continue }
-            // mach_absolute_time on the HID value and CGEvent's nanoseconds
-            // both use system uptime. Keep a single-use press for filtering.
-            let ticks = Quartz.timestamp(value)
-            let scale = value_at(ctx,10)
-            let divisor = value_at(ctx,11)
-            let stamp = ticks/divisor*scale + (ticks%divisor)*scale/divisor
-            put(stamps,i,stamp)
-            let output = item(ctx,3)
-            if get(output,c"count") < 64 { append(output,number(i)) }
+            if i >= plate || !pad_transition(ctx,port,i,down) { continue }
+            queue_edge(ctx,i,down,button_code(plate == 2,i,Quartz.usage(el)),hid_ns(ctx,Quartz.timestamp(value)))
+        }
+    }
+}
+
+// Only repair releases confirmed by a fresh element read. A failed or
+// ambiguous read must not manufacture a release or a new press.
+priv fn reconcile_port(ctx: u64, port: u64, known: u64, down: u64) needs { Mac } {
+    let held = value_at(ctx,9) >> (12*port)
+    for i in 0..value_at(ctx,0) {
+        let bit: u64 = 1 << i
+        if held & known & bit != 0 && down & bit == 0 && pad_transition(ctx,port,i,false) {
+            queue_edge(ctx,i,false,0,0)
+            put(ctx,2,value_at(ctx,2)-(value_at(ctx,2) & bit))
+        }
+    }
+}
+
+priv fn reconcile_live(ctx: u64) needs { Mac,HID,Quartz,Pad } {
+    let devs = item(ctx,4)
+    let pair = value_at(ctx,0) == 2
+    for port in 0..get(devs,c"count") {
+        let dev = value_at(devs,port)
+        let elements = Quartz.elements(dev,0,0)
+        if elements == 0 { continue }
+        defer HID.release(elements)
+        let known: u64 = 0
+        let down: u64 = 0
+        let v: Vec<u64> = [0]
+        for j in 0..Quartz.count(elements) {
+            let el = Quartz.at(elements,j)
+            let .Some(i) = button_index(pair,el) else { continue }
+            let bit: u64 = 1 << i
+            if (value_at(ctx,9) >> (port*12)) & bit == 0 { continue }
+            if Quartz.value(dev,el,mut v.items.slice_mut(0,1)) != 0 || v[0] == 0 {
+                down = down | bit
+                continue
+            }
+            known = known | bit
+            if Quartz.integer(v[0]) != 0 { down = down | bit }
+        }
+        reconcile_port(ctx,port,known,down)
+    }
+    // Give the window server time to deliver a matching key-up before
+    // expiring a suppressed key whose physical release was already observed.
+    let now = hid_ns(ctx,Pad.ticks())
+    let held = value_at(ctx,2)
+    let pressed = physically_down(ctx)
+    for i in 0..value_at(ctx,0) {
+        let bit: u64 = 1 << i
+        if held & bit != 0 && pressed & bit == 0 && now > value_at(item(ctx,6),i)+100000000 {
+            put(ctx,2,value_at(ctx,2)-bit)
         }
     }
 }
@@ -116,27 +195,41 @@ priv fn near_press(stamp: u64, time: u64) -> bool {
 // keystrokes, leaving all other keyboards alone even if their keys are held.
 priv fn filter_pad(ctx: u64, i: u64, up: bool, event: u64) -> u64 needs { Mac, HID, Quartz, Pad } {
     let bit: u64 = 1 << i
+    let pair = value_at(ctx,0) == 2
+    let code = Quartz.field(event,if pair { 3 } else { 9 })
     let held = value_at(ctx,2)
-    if up {
-        if held & bit == 0 { return event }
-        put(ctx,2,held-bit)
-        return 0
+    let matched = held & bit != 0 && value_at(item(ctx,25),i) == code
+    let ordinary = item(ctx,26)
+    if up && !matched {
+        if value_at(ordinary,i) == code { put(ordinary,i,0) }
+        return event
     }
-    if value_at(ctx,1) & bit == 0 { return event }
-    if Quartz.field(event,8) != 0 { return if held & bit != 0 { 0 } else { event } }
-    let stamps = item(ctx,8)
+    // Repeats belong to the original press, even after a profile change.
+    if !pair && !up && Quartz.field(event,8) != 0 {
+        return if matched && value_at(ordinary,i) != code { 0 } else { event }
+    }
+    if !up && (value_at(ctx,1) & bit == 0 || value_at(ctx,21) != 0 || value_at(ctx,20) != 0 || value_at(ctx,24) != 0) {
+        if matched { put(ordinary,i,code) }
+        return event
+    }
+    let stamps = item(ctx,if up { 6 } else { 8 })
+    let codes = item(ctx,if up { 27 } else { 5 })
     let when = Pad.time(event)
-    // The HID queue and the window server deliver concurrently. Allow a
-    // bounded two milliseconds for the device to win that race.
+    // The queue and window server deliver concurrently. Wait at most 2 ms.
     for attempt in 0..5 {
         pull_pad(ctx)
-        if near_press(value_at(stamps,i),when) {
+        if value_at(codes,i) == code && near_press(value_at(stamps,i),when) {
             put(stamps,i,0)
-            put(ctx,2,held | bit)
+            if up { put(ctx,2,held-bit) }
+            else {
+                put(item(ctx,25),i,code)
+                put(ctx,2,held | bit)
+            }
             return 0
         }
-        if attempt < 4 { let _ = HID.delay(500) }
+        if attempt < 4 && get(item(ctx,7),c"count") > 0 { let _ = HID.delay(500) }
     }
+    if !pair { put(ordinary,i,if up { 0 } else { code }) }
     event
 }
 
@@ -169,5 +262,91 @@ test "duplicate keyboard interfaces release once" {
         assert pad_transition(ctx,1,0,false)
         assert pad_transition(ctx,0,1,false)
         assert value_at(ctx,9) == 0
+    }
+}
+
+test "suppressed repeat and up stay paired after changing to Default" {
+    provide { Mac,Pad,HID,Quartz } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let ctx = input_context(12,1)
+        defer { let _ = get(ctx,c"release") }
+        let key = Quartz.key(0,18,true)
+        defer HID.release(key)
+        Pad.set_time(key,100000000)
+        queue_edge(ctx,0,true,18,Pad.time(key))
+        assert filter_event(0,10,key,ctx) == 0
+        put(ctx,1,0)
+        Quartz.set_field(key,8,1)
+        assert filter_event(0,10,key,ctx) == 0
+        queue_edge(ctx,0,false,18,Pad.time(key))
+        assert filter_event(0,11,key,ctx) == 0 && value_at(ctx,2) == 0
+        assert filter_event(0,11,key,ctx) == key
+    }
+}
+
+test "ordinary keyboard press repeat and release survive a concurrent thumb hold" {
+    provide { Mac,Pad,HID,Quartz } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let codes: Vec<u64> = [18,83]
+        for code in codes {
+            let ctx = input_context(7,1)
+            defer { let _ = get(ctx,c"release") }
+            let key = Quartz.key(0,18,true)
+            let other = Quartz.key(0,code.to_u16(),true)
+            defer { HID.release(key); HID.release(other) }
+            Pad.set_time(key,100000000)
+            Pad.set_time(other,120000000)
+            queue_edge(ctx,0,true,18,Pad.time(key))
+            assert filter_event(0,10,key,ctx) == 0
+            assert filter_event(0,10,other,ctx) == other
+            Quartz.set_field(other,8,1)
+            assert filter_event(0,10,other,ctx) == other
+            assert filter_event(0,11,other,ctx) == other
+            queue_edge(ctx,0,false,18,Pad.time(key))
+            if code != 18 { assert filter_event(0,11,other,ctx) == other }
+            assert filter_event(0,11,key,ctx) == 0
+            Quartz.set_field(key,42,1312900929)
+            queue_edge(ctx,0,true,18,Pad.time(key))
+            assert filter_event(0,10,key,ctx) == key
+        }
+    }
+}
+
+test "two-button plate requires a matching physical edge in both directions" {
+    provide { Mac,Pad,HID,Quartz } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let ctx = input_context(2,1)
+        defer { let _ = get(ctx,c"release") }
+        let event = Quartz.key(0,18,true)
+        defer HID.release(event)
+        Pad.set_time(event,100000000)
+        Quartz.set_type(event,25)
+        Quartz.set_field(event,3,3)
+        assert filter_event(0,25,event,ctx) == event
+        queue_edge(ctx,0,true,3,Pad.time(event))
+        assert filter_event(0,25,event,ctx) == 0
+        assert filter_event(0,26,event,ctx) == event
+        queue_edge(ctx,0,false,3,Pad.time(event))
+        assert filter_event(0,26,event,ctx) == 0
+    }
+}
+
+test "a missing HID release is repaired once and the next press works" {
+    provide { Mac,Pad } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let ctx = input_context(12,1)
+        defer { let _ = get(ctx,c"release") }
+        assert pad_transition(ctx,0,0,true)
+        reconcile_port(ctx,0,0,0)
+        reconcile_port(ctx,0,1,1)
+        assert physically_down(ctx) == 1
+        reconcile_port(ctx,0,1,0)
+        reconcile_port(ctx,0,1,0)
+        assert physically_down(ctx) == 0 && get(item(ctx,3),c"count") == 1
+        assert value_at(item(ctx,3),0) == 16 && pad_transition(ctx,0,0,true)
     }
 }
