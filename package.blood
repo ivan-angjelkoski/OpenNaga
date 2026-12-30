@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "opennaga.main"
     ffi: Ffi {
-        symbols: ["objc_getClass", "objc_msgSend", "objc_allocateClassPair", "objc_registerClassPair", "class_addMethod", "objc_setAssociatedObject", "objc_getAssociatedObject", "fopen", "fileno", "fclose", "flock", "kqueue", "close", "signal", "kevent64", "sel_registerName", "opennaga_*", "IO*", "CF*", "CG*", "usleep", "sysctlbyname", "mach_timebase_info", "IsSecureEventInputEnabled"]
+        symbols: ["objc_getClass", "objc_msgSend", "objc_allocateClassPair", "objc_registerClassPair", "class_addMethod", "objc_setAssociatedObject", "objc_getAssociatedObject", "fopen", "fileno", "fclose", "flock", "kqueue", "close", "signal", "kevent64", "sel_registerName", "opennaga_*", "IO*", "CF*", "CG*", "usleep", "sysctlbyname", "mach_timebase_info", "mach_absolute_time", "IsSecureEventInputEnabled"]
         macos: Link {
             frameworks: ["AppKit", "Foundation", "IOKit", "CoreFoundation", "CoreGraphics", "ApplicationServices", "ServiceManagement", "Carbon"]
             libs: ["objc"]

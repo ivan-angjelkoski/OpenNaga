@@ -42,7 +42,7 @@ priv fn configure_buttons(ctx: u64, c: Config, active: u64, installed: u64) need
 
 priv fn reset_work(ctx: u64) needs { Mac,Quartz,HID } {
     let w = read_work(ctx)
-    release_modifiers(mut w.held_keys,0)
+    release_modifiers(ctx,mut w.held_keys,0)
     store_work(ctx,idle_work())
     let _ = get(item(ctx,3),c"removeAllObjects")
 }
@@ -66,7 +66,7 @@ priv fn dispatch_buttons(ctx: u64, now: u64) -> bool needs { Mac, HID, Quartz } 
         let _ = send(q,c"removeObjectAtIndex:",0)
         if i >= 16 && i < 28 {
             let index = i-16
-            if !change_held(mut w.held_keys,index,0) { return false }
+            if !change_held(ctx,mut w.held_keys,index,0) { return false }
             let began = w.hold_start[index]
             if began != 0 {
                 w.hold_start[index] = 0
@@ -82,8 +82,8 @@ priv fn dispatch_buttons(ctx: u64, now: u64) -> bool needs { Mac, HID, Quartz } 
         w.step = 0
         w.due = 0
         if !native && key != 0 {
-            if !Quartz.post_access() || !change_held(mut w.held_keys,i,key) {
-                release_modifiers(mut w.held_keys,0)
+            if !Quartz.post_access() || !change_held(ctx,mut w.held_keys,i,key) {
+                release_modifiers(ctx,mut w.held_keys,0)
                 return false
             }
         } else if !native { w.pending = b.steps.clone() }
@@ -94,13 +94,13 @@ priv fn dispatch_buttons(ctx: u64, now: u64) -> bool needs { Mac, HID, Quartz } 
         } else { replace_item(ctx,17,ns("Button ${i+1}   ·   ${caption(b)}")) }
         // Do not lose single presses when several arrive between timer ticks.
         if step_macro(mut w,now) is .Some(first) && !post(first) {
-            release_modifiers(mut w.held_keys,0)
+            release_modifiers(ctx,mut w.held_keys,0)
             return false
         }
     }
-    release_modifiers(mut w.held_keys,physically_down(ctx))
+    release_modifiers(ctx,mut w.held_keys,physically_down(ctx))
     if step_macro(mut w,now) is .Some(next) && !post(next) {
-        release_modifiers(mut w.held_keys,0)
+        release_modifiers(ctx,mut w.held_keys,0)
         return false
     }
     store_work(ctx,w)
@@ -115,7 +115,19 @@ priv fn pulse(ctx: u64) needs { Mac,HID,Quartz,Pad } {
     let tap = value_at(ctx,19)
     let disabled = tap != 0 && !Quartz.enabled(tap)
     let secure = Quartz.secure()
-    if value_at(ctx,0) != 2 { pull_pad(ctx) }
+    pull_pad(ctx)
+    let stale = last != 0 && now > last+250000000
+    let overflow = value_at(ctx,31) != 0
+    if stale || overflow || ((value_at(ctx,9) | value_at(ctx,2)) != 0 && now > value_at(ctx,28)+200000000) {
+        put(ctx,28,now)
+        reconcile_live(ctx)
+        if value_at(ctx,32) != 0 && device_id() != value_at(ctx,32) {
+            reset_work(ctx)
+            put(ctx,20,1)
+            return
+        }
+        put(ctx,31,0)
+    }
     if secure || value_at(ctx,24) != 0 {
         let before = value_at(ctx,24) != 0
         if before != secure {
@@ -140,7 +152,7 @@ priv fn pulse(ctx: u64) needs { Mac,HID,Quartz,Pad } {
         Quartz.enable_tap(tap,true)
         return
     }
-    if last != 0 && now > last+250000000 {
+    if stale || overflow {
         reset_work(ctx)
         return
     }

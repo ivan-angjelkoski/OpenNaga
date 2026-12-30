@@ -112,8 +112,27 @@ priv fn modifier_event(key: u64, down: bool, current: u64) -> u64 needs { Quartz
     e
 }
 
+// Track only non-OpenNaga flagsChanged events, one side at a time.
+// A shared modifier stays down until the last mouse or keyboard owner lets go.
+priv fn side_flag(key: u64) -> u64 { modifier_flags(key) & 0xffff }
+
+priv fn observe_modifier(ctx: u64, key: u64, flags: u64) -> bool needs { Mac } {
+    let side = side_flag(key)
+    if side == 0 { return false }
+    let old = value_at(ctx,29)
+    put(ctx,29,(old - (old & side)) | (flags & side))
+    value_at(ctx,30) & side != 0
+}
+
+priv fn claim_modifier(ctx: u64, key: u64, down: bool) -> bool needs { Mac } {
+    let side = side_flag(key)
+    let held = value_at(ctx,30)
+    put(ctx,30,if down { held | side } else { held-(held & side) })
+    value_at(ctx,29) & side == 0
+}
+
 // Remember the key at press time. A profile or binding may change before up.
-priv fn change_held(mut keys: Vec<u64>, i: u64, key: u64) -> bool needs { Quartz, HID } {
+priv fn change_held(ctx: u64, mut keys: Vec<u64>, i: u64, key: u64) -> bool needs { Mac,Quartz,HID } {
     let down = key != 0
     let code = if down { key } else { keys[i] }
     if code == 0 || (down && keys[i] != 0) { return true }
@@ -122,11 +141,15 @@ priv fn change_held(mut keys: Vec<u64>, i: u64, key: u64) -> bool needs { Quartz
         if down { keys[i] = code }
         return true
     }
-    if down && Quartz.key_state(1,code.to_u16()) { return true }
+    if !claim_modifier(ctx,code,down) {
+        if down { keys[i] = code }
+        return true
+    }
     let flags = Quartz.source_flags(1)
     for held in keys { flags = flags | modifier_flags(held) }
     let e = modifier_event(code,down,flags)
     if e == 0 {
+        let _ = claim_modifier(ctx,code,!down)
         if !down { keys[i] = code }
         return false
     }
@@ -136,16 +159,15 @@ priv fn change_held(mut keys: Vec<u64>, i: u64, key: u64) -> bool needs { Quartz
     true
 }
 
-priv fn release_modifiers(mut keys: Vec<u64>, pressed: u64) needs { Quartz, HID } {
+priv fn release_modifiers(ctx: u64, mut keys: Vec<u64>, pressed: u64) needs { Mac,Quartz,HID } {
     for i in 0..keys.len() {
         if keys[i] != 0 && pressed & (1 << i) == 0 {
-            let _ = change_held(mut keys,i,0)
+            let _ = change_held(ctx,mut keys,i,0)
         }
     }
 }
 
 priv fn physically_down(ctx: u64) -> u64 needs { Mac } {
-    if value_at(ctx,0) == 2 { return value_at(ctx,2) / 4096 }
     let held = value_at(ctx,9)
     (held | (held / 4096)) & 4095
 }
@@ -199,7 +221,30 @@ test "held state merges duplicate keypad interfaces and tracks the pair" {
         assert !pad_transition(ctx,0,3,false) && physically_down(ctx) == 8
         assert pad_transition(ctx,1,3,false) && physically_down(ctx) == 0
         put(ctx,0,2)
-        put(ctx,2,8192)
+        assert pad_transition(ctx,0,1,true)
         assert physically_down(ctx) == 2
+    }
+}
+
+test "keyboard and thumb share the same modifier in both orders" {
+    provide { Mac,Pad } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let ctx = input_context(2,3)
+        defer { let _ = get(ctx,c"release") }
+        for code in modifier_codes() {
+            let flags = modifier_flags(code)
+            // Thumb first, physical last. Do not post a synthetic release.
+            assert claim_modifier(ctx,code,true)
+            assert observe_modifier(ctx,code,flags)
+            assert !claim_modifier(ctx,code,false)
+            assert !observe_modifier(ctx,code,0)
+            // Physical first, thumb last. Transfer the hold to the thumb.
+            assert !observe_modifier(ctx,code,flags)
+            assert !claim_modifier(ctx,code,true)
+            assert observe_modifier(ctx,code,0)
+            assert claim_modifier(ctx,code,false)
+            assert value_at(ctx,29) == 0 && value_at(ctx,30) == 0
+        }
     }
 }
