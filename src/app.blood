@@ -1,67 +1,5 @@
 namespace opennaga
 
-priv fn run_buttons(mut a: App) needs { Mac, HID, Quartz, Pad } {
-    if a.session.ctx == 0 { return }
-    if a.config.plate != 2 { pull_pad(a.session.ctx) }
-    let q = item(a.session.ctx,3)
-    while get(q,c"count") > 0 {
-        let i = value_at(q,0)
-        let _ = send(q,c"removeObjectAtIndex:",0)
-        // Queue entries 0..11 are presses and 16..27 are releases.
-        if i >= 16 && i < 28 {
-            let index = i-16
-            let _ = change_held(mut a.session.held_keys,index,0)
-            let start_time = a.session.hold_start[index]
-            if start_time != 0 {
-                let elapsed = (std.perf.now_ns()-start_time)/1000000
-                a.session.hold_start[index] = 0
-                a.note = "Button ${index+1}   ·   Released after ${elapsed} ms"
-                a.dirty = true
-            }
-            continue
-        }
-        if i >= a.config.plate { continue }
-        let b = a.config.profiles[a.active].bindings[offset(a.config.plate)+i]
-        let key = held_key(b)
-        let native = a.session.mapping.installed & (1 << i) != 0
-        if native {
-            // macOS already delivered both sides of the modifier. Never
-            // inject another press or release for this button.
-            a.pending.clear()
-        } else if key != 0 {
-            a.pending.clear()
-            if !Quartz.post_access() || !change_held(mut a.session.held_keys,i,key) {
-                pause(mut a)
-                a.note = "Modifier unavailable. Check Accessibility."
-                a.dirty = true
-                return
-            }
-        } else { a.pending = b.steps.clone() }
-        a.step = 0
-        a.due = 0
-        a.note = "Button ${i+1}   ·   ${caption(b)}"
-        if key != 0 {
-            a.session.hold_start[i] = std.perf.now_ns()
-            a.note = "Button ${i+1}   ·   Holding ${caption(b)}"
-        }
-        if yes(a.window,c"isKeyWindow") && !a.record && !a.picking && a.tab == 0 { select_button(mut a,i) }
-        a.dirty = true
-    }
-    // A full queue can lose an up transition. Reconcile with the live HID state.
-    let pressed = physically_down(a.session.ctx)
-    release_modifiers(mut a.session.held_keys,pressed)
-    if a.step < a.pending.len() && std.perf.now_ns() >= a.due {
-        if !post(a.pending[a.step]) {
-            pause(mut a)
-            a.note = "Shortcut unavailable. Check Accessibility."
-            a.dirty = true
-            return
-        }
-        a.step += 1
-        a.due = std.perf.now_ns()+100000000
-    }
-}
-
 priv fn tick(mut a: App, check_device: bool) needs { Mac, HID, Quartz, Pad } {
     if a.record && !yes(a.window,c"isKeyWindow") {
         a.record = false
@@ -87,11 +25,10 @@ priv fn tick(mut a: App, check_device: bool) needs { Mac, HID, Quartz, Pad } {
             if a.config.remapping { enable(mut a,false) }
             a.dirty = true
         }
-        if a.session.tap != 0 && !Quartz.enabled(a.session.tap) {
-            pause(mut a)
-            a.note = "macOS stopped remapping. Enable it to retry."
-            a.dirty = true
-        }
+    }
+    if a.next_retry != 0 && std.perf.now_ns() >= a.next_retry && a.config.remapping {
+        enable(mut a,false)
+        a.dirty = true
     }
     let front = get(get(Mac.cls(c"NSWorkspace"),c"sharedWorkspace"),c"frontmostApplication")
     let id = string(get(front,c"bundleIdentifier"))
@@ -254,7 +191,7 @@ priv fn launch(config: Config, path: str, smoke: bool, note: str) needs { Mac, H
             let now = std.perf.now_ns()
             tick(mut a,now >= next)
             if now >= next { next = now + 1500000000 }
-            if !pump(app,mut a,if a.session.ctx == 0 { 0.35 } else { 0.012 }) { break }
+            if !pump(app,mut a,if a.session.ctx == 0 { 0.25 } else { 0.04 }) { break }
         }
     }
     stop(mut a.session)

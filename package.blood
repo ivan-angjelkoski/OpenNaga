@@ -3,9 +3,9 @@ Package {
     version: "0.1.0"
     entry: "opennaga.main"
     ffi: Ffi {
-        symbols: ["objc_getClass", "objc_msgSend", "sel_registerName", "opennaga_*", "IO*", "CF*", "CG*", "usleep", "mach_timebase_info"]
+        symbols: ["objc_getClass", "objc_msgSend", "sel_registerName", "opennaga_*", "IO*", "CF*", "CG*", "usleep", "mach_timebase_info", "IsSecureEventInputEnabled"]
         macos: Link {
-            frameworks: ["AppKit", "Foundation", "IOKit", "CoreFoundation", "CoreGraphics", "ApplicationServices", "ServiceManagement"]
+            frameworks: ["AppKit", "Foundation", "IOKit", "CoreFoundation", "CoreGraphics", "ApplicationServices", "ServiceManagement", "Carbon"]
             libs: ["objc"]
         }
     }

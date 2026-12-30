@@ -1,0 +1,225 @@
+namespace opennaga
+
+// The tap and timer run on the same thread, including inside AppKit's nested
+// menu and modal loops. Neither callback borrows an App or a Blood stack value.
+// Only transient work is serialized into the retained Foundation context.
+@derive(std.Json)
+priv struct Work {
+    held_keys: Vec<u64>
+    hold_start: Vec<u64>
+    pending: Vec<Chord> = []
+    step: u64 = 0
+    due: u64 = 0
+}
+
+priv fn idle_work() -> Work {
+    Work { held_keys: Vec.filled(12,0),hold_start: Vec.filled(12,0) }
+}
+
+priv fn replace_item(array: u64, i: u64, obj: u64) needs { Mac } {
+    let _ = Mac.two(array,Mac.sel(c"replaceObjectAtIndex:withObject:"),i,obj)
+}
+
+priv fn read_work(ctx: u64) -> Work needs { Mac } {
+    std.json.decode(string(item(ctx,14))) ?? idle_work()
+}
+
+priv fn store_work(ctx: u64, w: Work) needs { Mac } {
+    replace_item(ctx,14,ns(std.json.encode(w)))
+    put(ctx,15,if w.step < w.pending.len() { w.due } else { 0 })
+}
+
+priv fn configure_buttons(ctx: u64, c: Config, active: u64, installed: u64) needs { Mac } {
+    let bindings = make(c"NSMutableArray")
+    for i in 0..c.plate {
+        append(bindings,ns(std.json.encode(c.profiles[active].bindings[offset(c.plate)+i])))
+    }
+    replace_item(ctx,12,bindings)
+    put(ctx,13,installed)
+    let bits = mask(c,active)
+    put(ctx,1,bits - (bits & installed))
+}
+
+priv fn reset_work(ctx: u64) needs { Mac,Quartz,HID } {
+    let w = read_work(ctx)
+    release_modifiers(mut w.held_keys,0)
+    store_work(ctx,idle_work())
+    let _ = get(item(ctx,3),c"removeAllObjects")
+}
+
+priv fn step_macro(mut w: Work, now: u64) -> Option<Chord> {
+    if w.step >= w.pending.len() || now < w.due { return .None }
+    let chord = w.pending[w.step]
+    w.step += 1
+    w.due = now+100000000
+    .Some(chord)
+}
+
+priv fn dispatch_buttons(ctx: u64, now: u64) -> bool needs { Mac, HID, Quartz } {
+    let q = item(ctx,3)
+    let due = value_at(ctx,15)
+    if get(q,c"count") == 0 && (due == 0 || now < due) { return true }
+    let w = read_work(ctx)
+    let bindings = item(ctx,12)
+    while get(q,c"count") > 0 {
+        let i = value_at(q,0)
+        let _ = send(q,c"removeObjectAtIndex:",0)
+        if i >= 16 && i < 28 {
+            let index = i-16
+            if !change_held(mut w.held_keys,index,0) { return false }
+            let began = w.hold_start[index]
+            if began != 0 {
+                w.hold_start[index] = 0
+                replace_item(ctx,17,ns("Button ${index+1}   ·   Released after ${(now-began)/1000000} ms"))
+            }
+            continue
+        }
+        if i >= get(bindings,c"count") { continue }
+        let b: Binding = std.json.decode(string(item(bindings,i))) ?? Binding {}
+        let key = held_key(b)
+        let native = value_at(ctx,13) & (1 << i) != 0
+        w.pending.clear()
+        w.step = 0
+        w.due = 0
+        if !native && key != 0 {
+            if !Quartz.post_access() || !change_held(mut w.held_keys,i,key) {
+                release_modifiers(mut w.held_keys,0)
+                return false
+            }
+        } else if !native { w.pending = b.steps.clone() }
+        put(ctx,18,i+1)
+        if key != 0 {
+            w.hold_start[i] = now
+            replace_item(ctx,17,ns("Button ${i+1}   ·   Holding ${caption(b)}"))
+        } else { replace_item(ctx,17,ns("Button ${i+1}   ·   ${caption(b)}")) }
+        // Do not lose single presses when several arrive between timer ticks.
+        if step_macro(mut w,now) is .Some(first) && !post(first) {
+            release_modifiers(mut w.held_keys,0)
+            return false
+        }
+    }
+    release_modifiers(mut w.held_keys,physically_down(ctx))
+    if step_macro(mut w,now) is .Some(next) && !post(next) {
+        release_modifiers(mut w.held_keys,0)
+        return false
+    }
+    store_work(ctx,w)
+    true
+}
+
+priv fn pulse(ctx: u64) needs { Mac,HID,Quartz,Pad } {
+    if value_at(ctx,20) != 0 || value_at(ctx,21) != 0 { return }
+    let now = std.perf.now_ns()
+    let last = value_at(ctx,16)
+    put(ctx,16,now)
+    let tap = value_at(ctx,19)
+    let disabled = tap != 0 && !Quartz.enabled(tap)
+    let secure = Quartz.secure()
+    if value_at(ctx,0) != 2 { pull_pad(ctx) }
+    if secure || value_at(ctx,24) != 0 {
+        let before = value_at(ctx,24) != 0
+        if before != secure {
+            put(ctx,24,if secure { 1 } else { 0 })
+            replace_item(ctx,17,ns(if secure { "Secure input. Shortcut playback suspended." } else { "Remapping resumed." }))
+            reset_work(ctx)
+        }
+        let _ = get(item(ctx,3),c"removeAllObjects")
+        return
+    }
+    if disabled {
+        let retry = value_at(ctx,22)
+        if now < retry+250000000 { return }
+        reset_work(ctx)
+        if now > retry+10000000000 { put(ctx,23,0) }
+        if value_at(ctx,23) >= 3 {
+            put(ctx,20,1)
+            return
+        }
+        put(ctx,22,now)
+        put(ctx,23,value_at(ctx,23)+1)
+        Quartz.enable_tap(tap,true)
+        return
+    }
+    if last != 0 && now > last+250000000 {
+        reset_work(ctx)
+        return
+    }
+    if !dispatch_buttons(ctx,now) { put(ctx,20,2) }
+}
+
+@c_fn("opennaga_pulse")
+pub fn timer_pulse(_timer: u64, ctx: u64) {
+    provide { Mac,HID,Quartz,Pad } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        pulse(ctx)
+    }
+}
+
+priv fn input_modes() -> Vec<str> {
+    ["kCFRunLoopDefaultMode","NSEventTrackingRunLoopMode","NSModalPanelRunLoopMode"]
+}
+
+priv fn install_timer(ctx: u64) -> u64 needs { Mac,HID,Quartz } {
+    let info: Vec<u64> = [0,ctx,0,0,0]
+    let timer = Quartz.timer(0,Quartz.now()+0.012,0.012,0,0,HID.timer_callback(),mut info.items.slice_mut(0,5))
+    if timer != 0 { for mode in input_modes() { Quartz.add_timer(Quartz.main_loop(),timer,ns(mode)) } }
+    timer
+}
+
+priv fn run_buttons(mut a: App) needs { Mac,HID,Quartz,Pad } {
+    let ctx = a.session.ctx
+    if ctx == 0 { return }
+    let failure = value_at(ctx,20)
+    if failure != 0 {
+        pause(mut a)
+        a.session.error = if failure == 1 { 5 } else { 3 }
+        schedule_retry(mut a)
+        a.note = if failure == 1 { "Input interrupted. Retrying remapping." } else { "Shortcut unavailable. Check Accessibility." }
+        a.dirty = true
+        return
+    }
+    let selected = value_at(ctx,18)
+    if selected != 0 {
+        put(ctx,18,0)
+        if yes(a.window,c"isKeyWindow") && !a.record && !a.picking && a.tab == 0 { select_button(mut a,selected-1) }
+    }
+    let note = item(ctx,17)
+    if get(note,c"length") > 0 {
+        a.note = string(note)
+        replace_item(ctx,17,ns(""))
+        a.dirty = true
+    }
+}
+
+test "timer runs in menu and modal modes and consumes queued releases" {
+    provide { Mac,HID,Quartz,Pad } {
+        let pool = get(Mac.cls(c"NSAutoreleasePool"),c"new")
+        defer { let _ = get(pool,c"drain") }
+        let ctx = input_context(12,0)
+        defer { let _ = get(ctx,c"release") }
+        let timer = install_timer(ctx)
+        assert timer != 0
+        defer { Quartz.invalidate_timer(timer); HID.release(timer) }
+        for mode in ["NSModalPanelRunLoopMode","NSEventTrackingRunLoopMode"] {
+            put(ctx,16,0)
+            let _ = Quartz.run_mode(ns(mode),0.06,false)
+            assert value_at(ctx,16) != 0
+        }
+        let c = defaults()
+        c.plate = 12
+        c.profiles[0].bindings[9] = preset(18)
+        configure_buttons(ctx,c,0,0)
+        append(item(ctx,3),number(0))
+        append(item(ctx,3),number(16))
+        assert dispatch_buttons(ctx,100)
+        assert value_at(ctx,18) == 1 && get(item(ctx,3),c"count") == 0
+    }
+}
+
+test "automatic recovery backs off and leaves permission decisions to the user" {
+    assert retryable(1) && retryable(4) && retryable(5)
+    assert !retryable(2) && !retryable(3) && !retryable(0)
+    assert retry_delay(1) == retry_delay(0)*2
+    assert retry_delay(99) == 16000000000
+}

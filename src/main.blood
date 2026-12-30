@@ -8,6 +8,8 @@ priv struct App {
     path: str
     config: Config
     session: Session = Session {}
+    next_retry: u64 = 0
+    attempts: u64 = 0
     login: u64 = 0
     tab: u64 = 0
     profile: u64 = 0
@@ -24,9 +26,6 @@ priv struct App {
     choice: Vec<u64>
     color: u64 = 1
     applied_color: Option<u64> = .None
-    pending: Vec<Chord> = []
-    step: u64 = 0
-    due: u64 = 0
     dirty: bool = true
 }
 
@@ -44,7 +43,7 @@ priv fn redraw(a: App) needs { Mac } {
     txt(v,252.0,66.0,400.0,if connected { "Connected   ·   USB" } else { "Disconnected   ·   Edit offline" },12.5,v.muted,false)
     let on = a.session.ctx != 0
     let waiting = !connected && a.config.remapping
-    pill(v,2,869.0,40.0,181.0,if on || (!connected && a.config.remapping) { "Pause remapping" } else { "Enable remapping" },!on)
+    pill(v,2,869.0,40.0,181.0,if on || a.next_retry != 0 || (!connected && a.config.remapping) { "Pause remapping" } else { "Enable remapping" },!on)
     line(v,206.0,98.0,874.0,1.0,v.line)
     if a.tab == 0 || a.tab == 3 {
         if a.picking { keyboard_picker(v,a) } else { layout(v,a) }
@@ -88,8 +87,7 @@ priv fn sync_input(mut a: App) needs { Mac,HID,Quartz } {
         if !update_native(mut a.session.mapping,desired,pressed) {
             a.note = "Native modifiers unavailable. Using shortcut events."
         }
-        let bits = mask(a.config,a.active)
-        put(a.session.ctx,1,bits - (bits & a.session.mapping.installed))
+        configure_buttons(a.session.ctx,a.config,a.active,a.session.mapping.installed)
     }
 }
 
@@ -126,10 +124,24 @@ priv fn show(window: u64) needs { Mac } {
 }
 
 priv fn pause(mut a: App) needs { Mac, HID, Quartz, Pad } {
+    a.next_retry = 0
     stop(mut a.session)
-    a.pending.clear()
-    a.step = 0
     a.note = "Remapping paused."
+}
+
+priv fn retry_delay(attempt: u64) -> u64 {
+    500000000 << (if attempt < 5 { attempt } else { 5 })
+}
+
+priv fn retryable(error: u64) -> bool { error == 1 || error == 4 || error == 5 }
+
+priv fn schedule_retry(mut a: App) {
+    a.next_retry = 0
+    if a.config.remapping && a.device != 0 && retryable(a.session.error) {
+        a.next_retry = std.perf.now_ns()+retry_delay(a.attempts)
+        a.attempts += 1
+        a.note = "Waiting for Trinity input. Retrying automatically."
+    } else { a.attempts = 0 }
 }
 
 priv fn enable(mut a: App, prompt: bool) needs { Mac, HID, Quartz, Pad } {
@@ -142,6 +154,7 @@ priv fn enable(mut a: App, prompt: bool) needs { Mac, HID, Quartz, Pad } {
         4 => "Could not open both Trinity keypad interfaces. Reconnect the mouse and retry."
         _ => if a.config.plate == 2 { "Remapping enabled." } else { "Keypad connected. Remapping enabled." }
     }
+    schedule_retry(mut a)
     sync_input(mut a)
 }
 
@@ -179,7 +192,7 @@ priv fn act(mut a: App, id: u64, selection: u64) needs { Mac, HID, Quartz, Pad }
     a.picking = false
     if id == 1 { show(a.window) }
     else if id == 2 {
-        if a.session.ctx != 0 || (a.device == 0 && a.config.remapping) {
+        if a.session.ctx != 0 || a.next_retry != 0 || (a.device == 0 && a.config.remapping) {
             pause(mut a)
             a.config.remapping = false
             save(mut a)
