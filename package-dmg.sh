@@ -45,6 +45,10 @@ image="$work/$name.dmg"
 OPENNAGA_SIGN_IDENTITY=- ./build.sh "$app"
 [[ $(lipo -archs "$app/Contents/MacOS/OpenNaga") == arm64 ]] ||
   fail "This package targets Apple silicon only."
+target=$(otool -l "$app/Contents/MacOS/OpenNaga" | awk '$1 == "minos" {print $2}')
+[[ $target == "$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" ]] ||
+  fail "The executable's deployment target ($target) differs from Info.plist."
+print "Verified arm64 deployment target macOS $target"
 if [[ $mode == --release ]]; then
   plutil -replace CFBundleIdentifier -string io.github.ivan-angjelkoski.OpenNaga "$app/Contents/Info.plist"
   codesign --force --options runtime --timestamp --sign "$identity" "$app"
